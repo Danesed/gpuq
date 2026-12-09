@@ -1,0 +1,23 @@
+# train -> eval -> summary, in one command:   gq plan examples/chain.toml
+# Each step starts only when the one before it succeeded.
+# Paths are relative to this file's folder.
+
+[defaults]
+prio = 0            # optional: anything gq run accepts (mem, cores, mode, ...)
+
+[[job]]
+name = "train"
+cmd = "python train.py --epochs 50"
+# no mem: learned from earlier runs (the first run measures it)
+
+[[job]]
+name = "eval"
+cmd = "python eval.py --ckpt model.pt"
+after = ["train"]
+expect = "metrics.json"     # exit 0 without this file counts as a failure
+
+[[job]]
+name = "summary"
+cmd = "python summary.py metrics.json"
+after = ["eval"]
+cores = 1

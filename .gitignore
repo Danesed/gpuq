@@ -1,0 +1,14 @@
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+*.egg-info/
+build/
+dist/
+*.db
+*.db-wal
+*.db-shm
+.review_scratch/
+docs/REVIEW_*.md
+*BRIEF*
+*brief*.md

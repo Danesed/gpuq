@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!--GQ_HEAD-->
+<title>gpuq</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<header>
+  <h1 title="gpuq: GPU job queue">gpuq</h1>
+  <span class="chip" id="who" title="You, as the scheduler sees you">…</span>
+  <span class="chip" id="mode" title="System mode: one daemon for all users. Private mode: only your jobs.">…</span>
+  <span class="chip" id="clock" title="Time of the last update">…</span>
+  <span class="spacer"></span>
+  <input id="search" placeholder="Search jobs…" title="Filter the job table and the Gantt by id, name, user or state" size="18">
+  <label class="chip act" title="Show only your own jobs"><input type="checkbox" id="mine"> my jobs</label>
+  <select id="colorby" title="Colour the bars by state or by user"><option value="state">colour: state</option><option value="user">colour: user</option></select>
+  <button id="theme" title="Switch light / dark">◐</button>
+  <button id="settingsbtn" class="act" title="Shared settings: allowed GPUs and CPU core pool">⚙ Settings</button>
+  <button id="tourbtn" class="act" title="Show the 4-step tour again">?</button>
+</header>
+<main>
+  <section id="gpusec"><h2>GPUs <span class="small" id="coresum"></span></h2><div id="cards"></div></section>
+  <section id="ganttsec"><h2>Timeline
+    <span class="act">
+      <button data-win="6,18" title="6 h back, 18 h ahead">-6h/+18h</button>
+      <button data-win="24,24" title="1 day back, 1 day ahead">±24h</button>
+      <button data-win="fit" title="Fit all bars">fit</button>
+    </span>
+    <span class="legend" id="legend"></span></h2>
+    <div id="ganttwrap"><svg id="gantt" width="100%" height="120"></svg></div></section>
+  <section id="jobsec"><h2>Jobs <span class="small">drag ⠿ to reorder your queued jobs (same priority) · click a row for details</span></h2>
+    <div class="scrollx"><table id="jobs"><thead><tr>
+      <th></th><th>ID</th><th>User</th><th>Name</th><th>State</th><th title="Higher runs first">Prio</th>
+      <th title="shareable: shares a GPU by memory · reserved: GPU alone">Mode</th>
+      <th title="Declared (or learned) peak / measured peak">Mem</th><th>GPUs</th><th>Cores</th>
+      <th>Start</th><th>End</th><th>Note</th></tr></thead><tbody></tbody></table></div></section>
+</main>
+<aside id="detail"></aside>
+<div id="tip"></div><div id="toast"></div>
+<dialog id="confirm"><p id="confirmtext"></p><div class="actions right">
+  <button id="confirmno">Keep it</button><button id="confirmyes" class="primary">Yes</button></div></dialog>
+<dialog id="settings"><h3 class="dlgtitle">Shared settings</h3>
+  <p class="small" id="settingsnote"></p>
+  <div class="edit"><label for="s_gpus">Allowed GPUs</label><input id="s_gpus" title="e.g. 1,2,3 or all"><span></span>
+  <label for="s_cores">Core pool</label><input id="s_cores" title="e.g. 48-191 or all"><span></span>
+  <label for="s_reserve">Kept for system</label><input id="s_reserve" title="cores never given to jobs, e.g. 48-55"><span></span>
+  <label for="s_head">GPU headroom</label><input id="s_head" title="memory kept free: 2G, or 1=4G,2=1G"><span></span></div>
+  <div class="actions right"><button id="s_cancel">Close</button><button id="s_save" class="primary">Save</button></div>
+</dialog>
+<!--GQ_STATIC-->
+<script src="/app.js"></script>
+</body>
+</html>

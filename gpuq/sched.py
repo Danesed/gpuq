@@ -1,0 +1,2325 @@
+"""Admission policy, daemon tick, launch, reap, retry and cancel.
+
+The same policy code (Pool, ready, choose) runs in the daemon and in the
+forecast of `gq gantt`, so the forecast follows the real rules.
+"""
+import errno
+import fcntl
+import json
+import math
+import os
+import pwd
+import re
+import select
+import signal
+import statistics
+import subprocess
+import sys
+import time
+
+from . import gpu, limits, osread, store
+from .store import ints
+
+WRAP = os.path.join(os.path.dirname(os.path.abspath(__file__)), "wrap.py")
+# Root starts processes only by absolute path, with this environment and no
+# other: nothing from a user's environment (PATH, LD_*, PYTHON*) is used
+# before the wrapper has switched to the user.
+FIXED_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
+FIXED_ENV = {"PATH": FIXED_PATH, "LANG": "C.UTF-8"}
+HELPER_DEADLINE = {"read-exit": 10.0, "check": 10.0, "notify": 90.0}
+OUT_LIMIT = 1 << 20  # bytes of a helper's answer
+NOTIFY_QUEUE = 100   # waiting notifications per user (older ones are dropped)
+LAUNCH_TIMEOUT = 60.0  # seconds for systemd-run to start a job's unit
+BAD = object()  # a helper answer that is not strict UTF-8 JSON of valid text (R7-1)
+BAD_RECORD = {"rc": None, "error": "bad exit record"}
+# The CPUs this process may use, read once at import (before any thread could
+# change its own affinity): the default core pool.
+START_CPUS = frozenset(os.sched_getaffinity(0))
+
+
+def decode_answer(raw):
+    """A helper's answer (bytes, written as its owner) as a Python value, or
+    BAD: everything that crosses from a user into the daemon is untrusted
+    bytes (R7-1). Strict UTF-8, JSON, at most 32 levels deep, every string
+    (also a key) valid UTF-8 without NUL or lone surrogate. None if empty."""
+    if not raw:
+        return None
+    try:
+        obj = json.loads(raw[:OUT_LIMIT].decode("utf-8"))
+    except (ValueError, RecursionError):
+        return BAD
+    todo = [(obj, 0)]
+    while todo:
+        x, depth = todo.pop()
+        if depth > 32:
+            return BAD
+        if isinstance(x, str):
+            if not store.valid_text(x, OUT_LIMIT):
+                return BAD
+        elif isinstance(x, list):
+            todo.extend((y, depth + 1) for y in x)
+        elif isinstance(x, dict):
+            for k, v in x.items():
+                if not store.valid_text(k, 256):
+                    return BAD
+                todo.append((v, depth + 1))
+    return obj
+
+
+def exit_record(rec):
+    """One record of a read-exit answer, checked again in the daemon (R7-1):
+    the valid record, None (no answer for it: asked again), or BAD_RECORD."""
+    if rec is None:
+        return None
+    if not isinstance(rec, dict):
+        return dict(BAD_RECORD)
+    if rec.get("missing") is True:
+        return {"missing": True}
+    rc, err = rec.get("rc"), rec.get("error")
+    if not (rc is None or (type(rc) is int and -255 <= rc <= 255)):
+        return dict(BAD_RECORD)
+    if err is not None and not store.valid_text(err, 1024):
+        return dict(BAD_RECORD)
+    return {"rc": rc, "oom": rec.get("oom") is True, "expect_ok": rec.get("expect_ok") is True,
+            "error": err}
+
+
+def exit_records(ids, ans):
+    """The records of a read-exit answer, one per id: None for a missing
+    answer, BAD_RECORD for every job if the answer is BAD or not a list of
+    the right length (the helper wrote it; nothing in it is trusted)."""
+    if ans is None:
+        return [None] * len(ids)
+    if ans is BAD or not isinstance(ans, list) or len(ans) != len(ids):
+        return [dict(BAD_RECORD) for _ in ids]
+    return [exit_record(r) for r in ans]
+
+
+def systemd_run():
+    """Absolute path of systemd-run (GPUQ_SYSTEMD_RUN in the daemon's own
+    environment, else the system's copy). Never a PATH lookup."""
+    path = os.environ.get("GPUQ_SYSTEMD_RUN")
+    if path:
+        if not os.path.isabs(path):
+            raise ValueError("GPUQ_SYSTEMD_RUN must be an absolute path")
+        return path
+    for path in ("/usr/bin/systemd-run", "/bin/systemd-run"):
+        if os.path.exists(path):
+            return path
+    return "/usr/bin/systemd-run"
+
+
+def systemctl_path():
+    """Absolute path of systemctl (GPUQ_SYSTEMCTL in the daemon's own
+    environment, else the system's copy). Never a PATH lookup."""
+    path = os.environ.get("GPUQ_SYSTEMCTL")
+    if path:
+        if not os.path.isabs(path):
+            raise ValueError("GPUQ_SYSTEMCTL must be an absolute path")
+        return path
+    for path in ("/usr/bin/systemctl", "/bin/systemctl"):
+        if os.path.exists(path):
+            return path
+    return "/usr/bin/systemctl"
+
+
+def systemctl(*args, timeout=10):
+    """Run systemctl as the daemon, with FIXED_ENV. Return CompletedProcess."""
+    return osread.run([systemctl_path(), *args], env=FIXED_ENV, cwd="/",
+                      stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
+
+
+UNIT_NAME = re.compile(r"gpuq-([0-9a-f]{8})-(\d+)-(\d+)\.service")
+
+
+def unit_name(jid, attempt, tag):
+    """The transient systemd unit of one attempt of a job (system mode).
+    tag: this installation's random tag (store.unit_tag)."""
+    return f"gpuq-{tag}-{int(jid)}-{int(attempt)}.service"
+
+
+SHOW_PROPS = "--property=LoadState,ActiveState,MainPID,Slice"
+
+
+def parse_show(text, n):
+    """The output of `systemctl show --property=... U1 U2 ...`: one block of
+    KEY=VALUE lines per unit, in the order asked, blocks separated by an
+    empty line. Return n dicts (MainPID as int), or None if the output does
+    not have n blocks."""
+    blocks = [b for b in text.strip("\n").split("\n\n")] if text.strip() else []
+    if len(blocks) != n:
+        return None
+    out = []
+    for b in blocks:
+        kv = dict(ln.partition("=")[::2] for ln in b.splitlines())
+        pid = kv.get("MainPID", "0")
+        kv["MainPID"] = int(pid) if pid.isdigit() else 0
+        out.append(kv)
+    return out
+
+
+def unit_state(unit):
+    """The unit's LoadState, ActiveState, MainPID and Slice, as a dict. Raise
+    OSError or SubprocessError if systemctl cannot answer. Used off the loop
+    only (cancel, kill_unit); the loop asks through Scheduler.ask (D6-1)."""
+    r = systemctl("show", SHOW_PROPS, unit, timeout=10)
+    if r.returncode:
+        raise OSError(f"systemctl show {unit}: exit {r.returncode}")
+    kv = parse_show(r.stdout, 1)
+    if kv is None:
+        raise OSError(f"systemctl show {unit}: no answer")
+    return kv[0]
+
+
+def unit_lookup(unit, uid):
+    """What the service manager knows of a job's unit, for the owner uid:
+    ("running", pid): it runs, in user-UID.slice, its main process runs as
+        root (before the drop) or as uid (R5-6);
+    ("gone", 0): not loaded (--collect unloads it when it ends), or loaded
+        and ended: it will never run (again);
+    ("foreign", pid): a unit of that name that is not the job's (another
+        slice, or another user's process): never adopted, never signalled;
+    ("unknown", 0): systemctl failed, or the unit is still starting with no
+        main process: ask again later; never a reason to requeue (R5-3)."""
+    try:
+        kv = unit_state(unit)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return "unknown", 0
+    return unit_verdict(kv, uid)
+
+
+def unit_verdict(kv, uid):
+    """unit_lookup's answer from the unit's properties (a dict of unit_state)."""
+    load, active, pid = kv.get("LoadState", ""), kv.get("ActiveState", ""), kv["MainPID"]
+    if load == "not-found" or (load == "loaded" and active in ("inactive", "failed")):
+        return "gone", 0
+    if load != "loaded" or not pid:
+        return "unknown", 0
+    if kv.get("Slice") != f"user-{int(uid)}.slice":
+        return "foreign", pid
+    uids = proc_uids(pid)
+    if uids is None:  # the process ended meanwhile, or cannot be read: ask again
+        return "unknown", 0
+    if not set(uids) <= {0, uid}:
+        return "foreign", pid
+    return "running", pid
+
+
+def allowed_programs():
+    """The only programs the daemon starts (besides nvidia-smi)."""
+    progs = {sys.executable}
+    for fn in (systemd_run, systemctl_path):
+        try:
+            progs.add(fn())
+        except ValueError:
+            pass
+    return progs
+
+
+# Linux calls that some Python builds lack (D9-1): python-build-standalone
+# (uv) and conda builds of 3.9 have no os.pidfd_open or os.memfd_create, and
+# even their 3.11 has no fcntl.F_ADD_SEALS. The values below are Linux's own
+# (linux/fcntl.h, linux/memfd.h) and the same on every architecture.
+F_ADD_SEALS = getattr(fcntl, "F_ADD_SEALS", 1033)
+SEALS = (getattr(fcntl, "F_SEAL_SEAL", 1) | getattr(fcntl, "F_SEAL_SHRINK", 2)
+         | getattr(fcntl, "F_SEAL_GROW", 4) | getattr(fcntl, "F_SEAL_WRITE", 8))
+MFD_CLOEXEC, MFD_ALLOW_SEALING = 1, 2
+
+
+def _libc_call(name, *args):
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    fd = getattr(libc, name)(*args)
+    if fd < 0:
+        e = ctypes.get_errno()
+        raise OSError(e, os.strerror(e))
+    return fd
+
+
+def memfd_create(name, flags):
+    if hasattr(os, "memfd_create"):
+        return os.memfd_create(name, flags)
+    # the raw syscall, not glibc's wrapper (only from glibc 2.27, D10-1)
+    import platform
+    nr = {"x86_64": 319, "aarch64": 279}.get(platform.machine())
+    if nr is None:
+        raise OSError(errno.ENOSYS, "memfd_create: unknown architecture")
+    return _libc_call("syscall", nr, name.encode(), flags)
+
+
+def pidfd_open(pid):
+    if hasattr(os, "pidfd_open"):
+        return os.pidfd_open(pid)
+    return _libc_call("syscall", 434, pid, 0)  # SYS_pidfd_open on every architecture
+
+
+def sealed_memfd(data):
+    """A read-only memory file with data, positioned at 0: the input of a
+    wrapper or helper. Writing it never blocks, and nobody can change it."""
+    fd = memfd_create("gpuq-input", MFD_CLOEXEC | MFD_ALLOW_SEALING)
+    try:
+        view = memoryview(data)
+        while view:
+            view = view[os.write(fd, view):]
+        fcntl.fcntl(fd, F_ADD_SEALS, SEALS)
+        os.lseek(fd, 0, os.SEEK_SET)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def readable(fd):
+    """True if fd (a pidfd) is readable now. poll(), not select(): no limit
+    on the fd number."""
+    p = select.poll()
+    p.register(fd, select.POLLIN)
+    return bool(p.poll(0))
+
+
+def env_float(name, default):
+    return float(os.environ.get(name, default))
+
+
+# ---------------------------------------------------------------- topology
+
+def numa_of_gpus():
+    """{gpu index: NUMA node} from `nvidia-smi topo -m`; {} if not available."""
+    try:
+        out = osread.run([gpu.nvsmi(), "topo", "-m"], capture_output=True,
+                         timeout=60).stdout
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {}
+    lines = [re.sub(r"\x1b\[[0-9;]*m", "", ln) for ln in out.splitlines()]
+    try:  # any unexpected layout gives {} (D9-4): the daemon starts without NUMA hints
+        col = [c.strip() for c in lines[0].split("\t")].index("NUMA Affinity")
+        res = {}
+        for ln in lines[1:]:
+            cells = [c.strip() for c in ln.split("\t")]
+            if cells and re.fullmatch(r"GPU\d+", cells[0]) and len(cells) > col:
+                if cells[col].isdigit():
+                    res[int(cells[0][3:])] = int(cells[col])
+        return res
+    except (IndexError, ValueError):
+        return {}
+
+
+TOPO = {}  # cached topology: nvidia-smi topo is slow and takes driver locks
+
+
+def topology(max_age=3600.0):
+    """(numa_of_gpus(), node_cpus()), read at most once per max_age seconds
+    (in the daemon and in every view: a view never runs nvidia-smi topo)."""
+    if not TOPO or time.monotonic() - TOPO["t"] > max_age:
+        TOPO.update(t=time.monotonic(), v=(numa_of_gpus(), node_cpus()))
+    return TOPO["v"]
+
+
+def read_mountinfo():
+    """A user's mount point may hold any bytes (FUSE, R8-2): surrogateescape."""
+    return osread.read_text("/proc/self/mountinfo")
+
+
+def proc_mount_problem(text, gids):
+    """A message if /proc hides other users' processes from this process
+    (hidepid other than 0/off, and we are not in its gid= group), else None.
+    Root without CAP_SYS_PTRACE does not see them either."""
+    for ln in text.splitlines():
+        left, sep, right = ln.partition(" - ")
+        f = left.split()
+        if not sep or len(f) < 5 or f[4] != "/proc" or not right.startswith("proc "):
+            continue
+        opts = dict(o.partition("=")[::2] for o in right.split()[-1].split(","))
+        hp = opts.get("hidepid")
+        if hp in (None, "0", "off"):
+            return None
+        if opts.get("gid", "").isdigit() and int(opts["gid"]) in gids:
+            return None
+        return (f"/proc is mounted with hidepid={hp}: the daemon cannot see the jobs' "
+                "processes, so it could not watch, signal or cancel them. Remount it "
+                "with hidepid=2,gid=GROUP and add SupplementaryGroups=GROUP to "
+                "gpuq.service (docs/SECURITY.md, section hidepid)")
+    return None
+
+
+def node_cpus():
+    """{NUMA node: set of cpus} from /sys/devices/system/node; {} if missing."""
+    root = os.environ.get("GPUQ_SYS_NODE", "/sys/devices/system/node")
+    res = {}
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return res
+    for name in names:
+        if re.fullmatch(r"node\d+", name):
+            try:
+                res[int(name[4:])] = store.parse_cpus(
+                    osread.read_text(os.path.join(root, name, "cpulist")).strip())
+            except (OSError, ValueError):
+                pass
+    return res
+
+
+def cpu_times():
+    """{cpu: (busy, total)} jiffies from /proc/stat."""
+    res = {}
+    for ln in osread.lines(os.environ.get("GPUQ_PROC_STAT", "/proc/stat")):
+        p = ln.split()
+        if p and re.fullmatch(r"cpu\d+", p[0]):
+            v = [int(x) for x in p[1:]]
+            idle = v[3] + (v[4] if len(v) > 4 else 0)
+            res[int(p[0][3:])] = (sum(v) - idle, sum(v))
+    return res
+
+
+def busy_cpus(prev, cur):
+    """CPUs busier than GPUQ_BUSY_CORE (default 0.5) between two samples."""
+    thr = env_float("GPUQ_BUSY_CORE", 0.5)
+    out = set()
+    for c, (b, t) in cur.items():
+        if c in prev and t > prev[c][1] and (b - prev[c][0]) / (t - prev[c][1]) > thr:
+            out.add(c)
+    return out
+
+
+# ---------------------------------------------------------------- policy
+
+class Pool:
+    """Free resources at one moment. Memory in MiB per GPU, cores as a set."""
+
+    def __init__(self, gpus, headroom, cpu_pool, numa, nodes):
+        self.cap = {g: d["total"] - headroom.get(g, 0) for g, d in gpus.items()}
+        self.avail = {g: d["free"] - headroom.get(g, 0) for g, d in gpus.items()}
+        self.drained = dict(self.avail)            # free if all our jobs ended
+        self.count = {g: 0 for g in gpus}          # our jobs per GPU
+        self.reserved = set()                      # GPUs held by a reserved job
+        self.foreign = {g: [] for g in gpus}       # [(pid, MiB)] not ours
+        self.free_cpus = set(cpu_pool)
+        self.forever = set()                       # GPUs with a running service
+        self.near = {g: nodes.get(numa[g], set()) for g in gpus if g in numa}
+
+    def fit(self, j, allowed):
+        """Return (gpus, cpus) for job j, or a reason string."""
+        pins, avoid, n, mem = ints(j["gpu_ids"]), ints(j["avoid"]), j["ngpus"], j["mem_mb"]
+        if learning(j):
+            mem = store.parse_mem(os.environ.get("GPUQ_LEARN_MIN", "4G"))
+        cand = [g for g in allowed if (not pins or g in pins) and g not in avoid]
+        if sum(1 for g in cand if self.cap[g] >= mem) < n:
+            return "never fits on allowed GPUs"
+        cand = [g for g in cand if g not in self.reserved]
+        if j["mode"] == "reserved" or learning(j):
+            cand = [g for g in cand if self.count[g] == 0]
+            if j["require_idle"]:
+                cand = [g for g in cand if not self.foreign[g]]
+        fit = sorted((self.avail[g], g) for g in cand if self.avail[g] >= mem)
+        if len(fit) < n:
+            return "wait: GPU free" if j["mode"] == "reserved" else "wait: GPU memory"
+        gpus = sorted(g for _, g in fit[:n])  # best fit: smallest gap first
+        cpus = self.pick_cpus(j, gpus)
+        if cpus is None:
+            return "wait: CPU cores"
+        return gpus, cpus
+
+    def fits_when_drained(self, j, allowed):
+        """True if j would fit once all our own jobs have ended. Only such a
+        job may stop the backfill behind it (anti-starvation): a job that waits
+        for memory held by others' processes, or that can never fit, must not
+        stop the whole queue."""
+        pins, avoid, n, mem = ints(j["gpu_ids"]), ints(j["avoid"]), j["ngpus"], j["mem_mb"]
+        if learning(j):
+            mem = store.parse_mem(os.environ.get("GPUQ_LEARN_MIN", "4G"))
+        cand = [g for g in allowed if (not pins or g in pins) and g not in avoid]
+        if j["require_idle"]:
+            cand = [g for g in cand if not self.foreign[g]]
+        if j["mode"] == "reserved" or learning(j):
+            cand = [g for g in cand if g not in self.forever]  # a server never ends
+        return sum(1 for g in cand if self.drained[g] >= mem) >= n
+
+    def pick_cpus(self, j, gpus):
+        n = j["cores"]
+        if n <= 0:
+            return set()
+        near = set().union(*(self.near.get(g, set()) for g in gpus))
+        order = sorted(self.free_cpus & near) + sorted(self.free_cpus - near)
+        if len(order) >= n:
+            return set(order[:n])
+        if j["cores_flex"] and order:
+            return set(order)
+        return None
+
+    def take(self, j, gpus, cpus, held=None):
+        for g in gpus:
+            self.avail[g] -= j["mem_mb"] if held is None else held
+            self.count[g] += 1
+            if j["mode"] == "reserved":
+                self.reserved.add(g)
+        self.free_cpus -= cpus
+
+    def give(self, j, gpus, cpus, held, cpu_pool):
+        for g in gpus:
+            self.avail[g] += held
+            self.count[g] -= 1
+            if j["mode"] == "reserved":
+                self.reserved.discard(g)
+        self.free_cpus |= cpus & cpu_pool
+
+
+def learning(j):
+    """A first run with unknown memory: it gets a GPU without our other jobs and
+    reserves all its free memory, so it cannot be squeezed while we measure it."""
+    return j["learn"] and not j["mem_mb"] and j["mode"] == "shareable"
+
+
+def ready(j, dep):
+    """True, or a reason. dep(id, any_end) -> 'ok' | 'wait' | 'dead'.
+    Triggers are checked by the job owner's side (with the owner's rights),
+    which sets trig_ok; the admission only reads that flag."""
+    for d in store.jlist(j["after_ok"]):
+        s = dep(d, False)
+        if s == "dead":
+            return f"dependency {d} failed"
+        if s == "wait":
+            return f"wait: after {d}"
+    for d in store.jlist(j["after_any"]):
+        if dep(d, True) == "wait":
+            return f"wait: after-any {d}"
+    if (j["when_file"] or j["when_log"]) and not j["trig_ok"]:
+        return "trigger: " + ("file" if j["when_file"] else "log")
+    return True
+
+
+def choose(order, pool, allowed, dep, now, released=None, barriers=None):
+    """Apply the policy. Return ([(job, gpus, cpus)], {id: reason}).
+    released: if a list, gets the ids of starving jobs whose barrier ended.
+    barriers: {(uid, ""): start} of earlier barriers of the same user: a
+    retry, a new submit, or another command of the same user keeps the first
+    barrier's start, so a user never restarts the cycle within
+    GPUQ_BARRIER_COOLDOWN (1 day; R4-2, R5-4). New starts are added."""
+    starve = env_float("GPUQ_STARVE", 1800)
+    hold_max = env_float("GPUQ_BARRIER_MAX", 4 * 3600)
+    cooldown = env_float("GPUQ_BARRIER_COOLDOWN", 86400)
+    picks, reasons = [], {}
+    for k, j in enumerate(order):
+        r = ready(j, dep)
+        if r is not True:
+            reasons[j["id"]] = r
+            continue
+        got = pool.fit(j, allowed)
+        if isinstance(got, str):
+            reasons[j["id"]] = got
+            # Anti-starvation: a job that waited too long stops backfill behind it,
+            # but only if the end of our own jobs (servers excluded: they never
+            # end) would let it start, and for at most GPUQ_BARRIER_MAX seconds.
+            if (got.startswith("wait: GPU") and now - j["submit_ts"] > starve
+                    and pool.fits_when_drained(j, allowed)):
+                ident = (j["uid"], "")  # one barrier cycle per user (R5-4)
+                first = (barriers or {}).get(ident)
+                if first is None or now - first > cooldown:
+                    first = j["submit_ts"] + starve  # a new barrier cycle
+                    if barriers is not None:
+                        barriers[ident] = first
+                if now - first > hold_max:
+                    if released is not None:
+                        released.append(j["id"])
+                    continue
+                for later in order[k + 1:]:
+                    reasons.setdefault(later["id"], f"wait: behind starving job {j['id']}")
+                break
+            continue
+        if learning(j):
+            j["mem_mb"] = max(0, min(pool.avail[g] for g in got[0]))
+        pool.take(j, *got)
+        picks.append((j, *got))
+    return picks, reasons
+
+
+# ---------------------------------------------------------------- live view
+
+def allowed_gpus(db, gpus):
+    spec = store.get_config(db, "gpus", "all")
+    return sorted(gpus) if spec == "all" else [g for g in ints(spec) if g in gpus]
+
+
+def parse_headroom(spec, gpus=()):
+    """'2G' or '1=4G,2=1G' -> {gpu: MiB}. Raise ValueError on a bad spec."""
+    out = {}
+    for part in (spec or "").split(","):
+        if "=" in part:
+            g, v = part.split("=", 1)
+            out[int(g)] = store.parse_mem(v)
+        elif part.strip():
+            out.update({g: store.parse_mem(part) for g in gpus})
+    return out
+
+
+def headroom(db, gpus):
+    try:
+        return parse_headroom(store.get_config(db, "headroom", ""), gpus)
+    except ValueError:  # set_config checks it; never stop admission over it
+        return {}
+
+
+def base_pool(db):
+    """The configured core pool, else the CPUs this process could use when it
+    started (read once: a thread's own affinity never shrinks the pool)."""
+    spec = store.get_config(db, "cores", "")
+    return store.parse_cpus(spec) if spec else set(START_CPUS)
+
+
+def daemon_core(db):
+    """A core kept out of the jobs' pool: 'none' (default), 'auto' = the
+    highest core of the pool, or a core number. The scheduler is never pinned
+    to it (nor to any core): it runs at normal priority on any core."""
+    spec = store.get_config(db, "daemon_core", "none")
+    if spec == "none":
+        return None
+    return max(base_pool(db), default=None) if spec == "auto" else int(spec)
+
+
+def cpu_pool(db):
+    pool = base_pool(db) - store.parse_cpus(store.get_config(db, "core_reserve", ""))
+    return pool - {daemon_core(db)}
+
+
+def order_pending(db, states=("PENDING",)):
+    """Queued rows in policy order, without the command (not needed here)."""
+    q = ",".join("?" * len(states))
+    cols = ",".join(r[1] for r in db.execute("PRAGMA table_info(jobs)") if r[1] != "cmd")
+    return [dict(r) for r in db.execute(
+        f"SELECT {cols} FROM jobs WHERE state IN ({q}) ORDER BY prio DESC, seq ASC", states)]
+
+
+def live_pool(db, gpus, busy=frozenset(), topo=None):
+    """Build the Pool from nvidia-smi data and our running jobs.
+
+    Each running job keeps a reservation: declared peak minus what it uses now.
+    """
+    numa, nodes = topo if topo else topology()
+    cpool = cpu_pool(db)
+    pool = Pool(gpus, headroom(db, gpus), cpool, numa, nodes)
+    running = [dict(r) for r in db.execute(
+        "SELECT * FROM jobs WHERE state IN ('ADMITTED','STARTING','RUNNING')")]
+    job_of = owner_map(gpus, running, store.get_config(db, "unit_tag"))
+    for g, d in gpus.items():
+        for pid, mem in d["apps"]:
+            if job_of.get(pid) is None:
+                pool.foreign[g].append((pid, mem))
+    for j in running:
+        j["used"] = {}
+        try:  # one row never fails the pool (R8, per-item isolation)
+            for g in ints(j["gpus"]):
+                if g not in gpus:
+                    continue
+                used = sum(m for p, m in gpus[g]["apps"] if job_of.get(p) == j["id"])
+                j["used"][g] = used
+                if j["service"]:
+                    pool.forever.add(g)  # a server never ends: never "drains"
+                else:
+                    pool.drained[g] += used
+                pool.take(j, [g], set(), held=max(0, j["mem_mb"] - used))
+            pool.free_cpus -= store.parse_cpus(j["cpus"] or "")
+        except Exception as e:  # noqa: BLE001
+            gpu.warn(f"job {j['id']} left out of the pool: {e!r}")
+    pool.free_cpus -= busy
+    return pool, running, cpool
+
+
+def compact(cpus):
+    """{0,1,2,5} -> '0-2,5'."""
+    out, run = [], []
+    for c in sorted(cpus):
+        if run and c == run[-1] + 1:
+            run.append(c)
+            continue
+        if run:
+            out.append(f"{run[0]}-{run[-1]}" if len(run) > 1 else str(run[0]))
+        run = [c]
+    if run:
+        out.append(f"{run[0]}-{run[-1]}" if len(run) > 1 else str(run[0]))
+    return ",".join(out) or "none"
+
+
+def owner_map(gpus, running, tag=None):
+    """{GPU process pid: id of our job that owns it, or None}. A job owns the
+    processes of the session its wrapper leads (sid = the wrapper's pid) and,
+    in system mode (tag: this install's unit tag), every process of its
+    systemd unit (also those that left the session with setsid), but only if
+    the cgroup path is exactly the job's unit in its owner's slice, with the
+    row's uid and attempt (R5-2)."""
+    by_sid = {j["pid"]: j["id"] for j in running if j.get("pid")}
+    rows = {j["id"]: j for j in running}
+    out = {}
+    for d in gpus.values():
+        for pid, _ in d["apps"]:
+            if pid in out:
+                continue
+            jid = None
+            try:  # one process never fails the map: an error makes it foreign (R8-1)
+                u = gpu.unit_job(pid) if tag else None
+                if u:
+                    uid, utag, ujid, attempt = u
+                    j = rows.get(ujid)
+                    if j and utag == tag and j["uid"] == uid and int(j["attempt"]) == attempt:
+                        jid = ujid
+                if jid is None:
+                    st = gpu.stat_or_none(pid)
+                    jid = by_sid.get(st["sid"]) if st else None
+            except Exception as e:  # noqa: BLE001
+                gpu.warn(f"GPU process {pid} counted as foreign: {e!r}")
+                jid = None
+            out[pid] = jid
+    return out
+
+
+def load_barriers(db):
+    """{(uid, key): start} of the barriers of the last GPUQ_BARRIER_COOLDOWN."""
+    since = time.time() - env_float("GPUQ_BARRIER_COOLDOWN", 86400)
+    return {(u, k): t for u, k, t in db.execute(
+        "SELECT uid, key, start FROM barriers WHERE start > ?", (since,))}
+
+
+def live_dep(db):
+    states = dict(db.execute("SELECT id, state FROM jobs").fetchall())
+
+    def dep(d, any_end):
+        s = states.get(d)
+        if s == "DONE" or (any_end and s in store.TERMINAL):
+            return "ok"
+        if s is None or s in ("FAILED", "CANCELLED"):
+            return "dead"
+        return "wait"
+    return dep
+
+
+MAX_ROWS = 5000  # rows (all states) kept per user; config key max_rows
+
+
+def dep_ids(db):
+    """Ids that a queued or running job waits for (--after, --after-any)."""
+    out = set()
+    for a, b in db.execute("SELECT after_ok, after_any FROM jobs WHERE state NOT IN "
+                           "('DONE','FAILED','CANCELLED') AND (after_ok != '[]' OR "
+                           "after_any != '[]')"):
+        out.update(store.jlist(a) + store.jlist(b))
+    return out
+
+
+def delete_rows(db, ids):
+    for jid in ids:
+        store.drop_spec(jid)
+        db.execute("DELETE FROM jobs WHERE id=?", (jid,))
+
+
+def trim_rows(db, uid, n):
+    """Delete n finished rows of uid, oldest first (cancelled jobs that never
+    started first), never one that a queued job waits for. Return how many
+    were deleted."""
+    if n <= 0:
+        return 0
+    needed = dep_ids(db)
+    rows = [r[0] for r in db.execute(
+        "SELECT id FROM jobs WHERE uid=? AND state IN ('DONE','FAILED','CANCELLED') "
+        "ORDER BY start_ts IS NOT NULL, id LIMIT ?", (uid, n + len(needed)))
+        if r[0] not in needed][:n]
+    delete_rows(db, rows)
+    return len(rows)
+
+
+SERVICE_S = 10 * 365 * 86400  # "no end" for the forecast of a server
+
+
+def duration(db, j):
+    """Return (seconds, is_estimate) for a job."""
+    if j.get("service"):
+        return SERVICE_S, False  # a server runs until it is stopped
+    if j["est_s"]:
+        return j["est_s"], False
+    # Only this user's own runs (like the memory and core learning).
+    past = [r[0] - r[1] for r in db.execute(
+        "SELECT end_ts, start_ts FROM jobs WHERE state='DONE' AND key=? AND uid=? AND "
+        "service=0 AND start_ts IS NOT NULL ORDER BY id DESC LIMIT 5", (j["key"], j["uid"]))]
+    if not past:
+        prefix = re.split(r"[-_.:/ \d]", j["name"])[0] or j["name"]
+        past = [r[0] - r[1] for r in db.execute(
+            "SELECT end_ts, start_ts FROM jobs WHERE state='DONE' AND name LIKE ? AND uid=? "
+            "AND service=0 AND start_ts IS NOT NULL ORDER BY id DESC LIMIT 5",
+            (prefix + "%", j["uid"]))]
+    if past:
+        return statistics.median(past), True
+    return env_float("GPUQ_DEFAULT_EST", 3600), True
+
+
+# ---------------------------------------------------------------- process control
+
+SIGNALS = {"INT": signal.SIGINT, "TERM": signal.SIGTERM, "HUP": signal.SIGHUP,
+           "QUIT": signal.SIGQUIT, "USR1": signal.SIGUSR1, "USR2": signal.SIGUSR2,
+           "PIPE": signal.SIGPIPE, "KILL": signal.SIGKILL}
+
+
+def kill_group(pgid, grace=10.0):
+    """Kill one process group by its recorded PGID. Never a name pattern."""
+    if not pgid or pgid <= 1 or pgid == os.getpgrp():
+        raise ValueError(f"refuse to kill process group {pgid}")
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    end = time.time() + grace
+    while time.time() < end and gpu.group_alive(pgid):
+        time.sleep(0.1)
+    if gpu.group_alive(pgid):
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
+def owns_group(j):
+    """True if the recorded job is still this job (no PID reuse): its wrapper
+    runs (same pid and start time), or the wrapper is gone and its session
+    still has members (a session id is not reused while it has members)."""
+    if not j["pid"]:
+        return False
+    live = gpu.liveness(j["pid"], j["pstart"])
+    if live != "dead":
+        return live == "alive"
+    try:
+        gone = gpu.proc_stat(j["pid"]) is None
+        return gone and bool(gpu.session_procs(j["pid"]))
+    except gpu.Unknown:
+        return False
+
+
+owns_job = owns_group
+
+
+def proc_uids(pid):
+    """The real, effective, saved and filesystem uid of pid (from
+    /proc/PID/status, which shows them even for a non-dumpable process)."""
+    try:
+        for ln in osread.lines(f"/proc/{int(pid)}/status"):
+            if ln.startswith("Uid:"):
+                return [int(x) for x in ln.split()[1:5]]
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def as_owner(j, wait=2.0):
+    """True once the job's wrapper runs as the owner (it starts as root and
+    drops within milliseconds). A user's request never makes the daemon
+    signal a process that still runs as root (N12, R4-12)."""
+    end = time.monotonic() + wait
+    while True:
+        uids = proc_uids(j["pid"])
+        if uids is None or set(uids) == {j["uid"]}:
+            return True
+        if time.monotonic() >= end:
+            return False
+        time.sleep(0.02)
+
+
+def job_leader(j):
+    """The job's command: the wrapper's child, leader of its own process
+    group (the wrapper starts it like a shell starts a job). None if it has
+    ended."""
+    for pid in gpu.children(j["pid"]):
+        st = gpu.stat_or_none(pid)
+        if st and st["pgid"] == pid:
+            return pid
+    return None
+
+
+def signal_job(j, sig, whom="leader"):
+    """Send one signal to a running job, as a shell would: whom="leader"
+    (`kill -SIG $!`) reaches the command's process only; whom="group" (Ctrl-C
+    at a terminal) reaches the command's process group. True if sent. Not
+    while the command does not run as the owner (N12)."""
+    if j["state"] != "RUNNING" or not owns_group(j):
+        return False
+    pid = job_leader(j)
+    if pid is None:
+        if whom != "group":
+            return False  # like `kill $!` after the command ended: no such process
+        targets = [pg for _, pg in session_or_empty(j["pid"]) if pg != j["pid"]]
+    else:
+        targets = [pid]
+    for t in targets:
+        uids = proc_uids(t)
+        if uids is not None and set(uids) != {j["uid"]}:
+            return False
+    sent = False
+    for t in set(targets):
+        try:
+            if whom == "group":
+                os.killpg(t, sig)
+            else:
+                os.kill(t, sig)
+            sent = True
+        except ProcessLookupError:
+            pass
+    return sent
+
+
+def session_or_empty(sid):
+    try:
+        return gpu.session_procs(sid)
+    except gpu.Unknown:
+        return []
+
+
+def kill_session(sid, grace=10.0, wrapper=None):
+    """Stop every process group of session sid (the job's): SIGTERM, then
+    SIGKILL after grace seconds. This also reaches processes that made their
+    own group (GNU timeout, make, set -m). wrapper: the wrapper's pid, which
+    gets the signal last (it records the command's exit)."""
+    if not sid or sid <= 1 or sid == os.getsid(0):
+        raise ValueError(f"refuse to kill session {sid}")
+
+    def send(sig):
+        groups = {pg for _, pg in session_or_empty(sid)}
+        for pg in sorted(groups, key=lambda g: g == wrapper):
+            if pg > 1:
+                try:
+                    os.killpg(pg, sig)
+                except (ProcessLookupError, PermissionError):
+                    pass
+        return groups
+    if not send(signal.SIGTERM):
+        return
+    end = time.time() + grace
+    while time.time() < end and gpu.session_alive(sid):
+        time.sleep(0.1)
+    if gpu.session_alive(sid):
+        send(signal.SIGKILL)
+
+
+# systemd-run errors that mean "the system is short of something now": the
+# job waits and is tried again for as long as it takes (R4-10). Any other
+# error is a fault (an unknown property, a policy refusal, a broken install):
+# after SD_FAULT_TRIES tries the job fails with systemd-run's own message
+# (L-D5-1).
+SD_TRANSIENT = re.compile(r"resource temporarily unavailable|cannot allocate memory|too many "
+                          r"(open files|tasks)|no buffer space|connection timed out|timed? ?out"
+                          r"|transport endpoint|connection refused|no such file or directory.*"
+                          r"bus|failed to connect to bus|activation.*timed out|EAGAIN|ENOMEM",
+                          re.I)
+SD_FAULT_TRIES = 3
+
+
+def kill_unit(unit, grace=10.0, uid=None):
+    """Stop every process of a job's systemd unit (its whole cgroup, also
+    processes that left the session): SIGTERM, then SIGKILL after grace.
+    systemctl kill --kill-whom defaults to all. uid: the job's owner; the
+    unit must then be in user-UID.slice with a main process of root or uid
+    (R5-6). True if the unit took the signal. It waits on the main process's
+    pidfd (no systemctl call per poll, R5-8)."""
+    pid = 0
+    if uid is not None:
+        what, pid = unit_lookup(unit, uid)
+        if what != "running":
+            return False
+    try:
+        fd = pidfd_open(pid) if pid else None
+    except OSError:
+        fd = None
+    try:
+        try:
+            if systemctl("kill", "--signal=SIGTERM", unit).returncode:
+                return False
+        except (OSError, subprocess.SubprocessError):
+            return False
+        if fd is not None:
+            p = select.poll()  # poll(): fd numbers above 1023 are fine (N4)
+            p.register(fd, select.POLLIN)
+            p.poll(grace * 1000)
+            done = readable(fd)
+        else:
+            end, done = time.time() + grace, False
+            while time.time() < end and not done:
+                try:
+                    done = unit_state(unit).get("ActiveState") not in (
+                        "active", "activating", "deactivating")
+                except (OSError, subprocess.SubprocessError):
+                    pass
+                if not done:
+                    time.sleep(0.5)
+        if not done:
+            try:
+                systemctl("kill", "--signal=SIGKILL", unit)
+            except (OSError, subprocess.SubprocessError):
+                pass
+        return True
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def stop_job(j, grace, system, tag=None):
+    """Send SIGTERM (then SIGKILL) to all of a running job. True if sent."""
+    if system and tag and kill_unit(unit_name(j["id"], j["attempt"], tag), grace, j["uid"]):
+        return True
+    if not session_or_empty(j["pid"]):
+        return False
+    kill_session(j["pid"], grace, wrapper=j["pid"])
+    return True
+
+
+def cancel(db, jid, grace=10.0, system=None, by=None, by_uid=None):
+    """Cancel a job. A running job is marked CANCELLED only after SIGTERM
+    reached it (its systemd unit in system mode, else every process group
+    of its session); if that cannot be done (its processes cannot be seen,
+    e.g. /proc with hidepid, or its wrapper still runs as root), return
+    "NOT_SENT" and change nothing. by, by_uid: who asked (the event log
+    names them, R6-4)."""
+    system = store.system_mode() if system is None else system
+    j = db.execute("SELECT * FROM jobs WHERE id=?", (jid,)).fetchone()
+    if j["state"] in store.TERMINAL:
+        return j["state"]
+    tag = store.get_config(db, "unit_tag")
+    nothing = False  # a RUNNING row with no process left: nothing to signal (R7-1)
+    if j["state"] == "RUNNING":
+        if not owns_group(j) or not as_owner(j):
+            if not no_process(j, system, tag):
+                return "NOT_SENT"
+            nothing = True
+    if j["state"] == "RUNNING" and not nothing:
+        # Signal first (R8-3): the row stays RUNNING, with its GPUs, marked
+        # CANCEL_MARK, until the stop was sent. A job that ends meanwhile
+        # (killed by this signal) is ended CANCELLED by finish(). On any
+        # failure the mark goes and the job runs on as before.
+        # Only the cancel that wrote the mark removes it (D9-3): a second
+        # cancel meanwhile sends its stop too, but never restores the row.
+        before = None if j["reason"] == CANCEL_MARK else j["reason"]
+        mine = db.execute("UPDATE jobs SET reason=? WHERE id=? AND state='RUNNING' "
+                          "AND reason IS NOT ?", (CANCEL_MARK, jid, CANCEL_MARK)).rowcount
+        if not mine:
+            now = db.execute("SELECT state, reason FROM jobs WHERE id=?", (jid,)).fetchone()
+            if now["state"] != "RUNNING" or now["reason"] != CANCEL_MARK:
+                return cancel(db, jid, grace, system, by, by_uid)  # it changed meanwhile
+
+        def restore():
+            if mine:
+                db.execute("UPDATE jobs SET reason=? WHERE id=? AND state='RUNNING' "
+                           "AND reason=?", (before, jid, CANCEL_MARK))
+        try:
+            sent = stop_job(j, grace, system, tag)
+        except BaseException as e:  # also Ctrl-C of a private-mode gq cancel (R9-3)
+            print(f"[gpuq] job {jid} cancel: {e!r}", file=sys.stderr, flush=True)
+            restore()
+            if not isinstance(e, Exception):
+                raise
+            sent = False
+        if not sent:
+            restore()
+            return "NOT_SENT"
+    cur = db.execute("UPDATE jobs SET state='CANCELLED', end_ts=?, reason='cancelled' "
+                     "WHERE id=? AND state=?", (time.time(), jid, j["state"]))
+    if not cur.rowcount:  # its state changed meanwhile: answer the new one
+        if j["state"] != "RUNNING":
+            return cancel(db, jid, grace, system, by, by_uid)
+        now = db.execute("SELECT state FROM jobs WHERE id=?", (jid,)).fetchone()[0]
+        if now != "CANCELLED":
+            return now
+    store.event(db, "CANCEL", jid, by=by, uid=by_uid)
+    return "CANCELLED"
+
+
+CANCEL_MARK = "cancel requested"  # reason of a RUNNING row while its stop is sent
+
+
+def no_process(j, system, tag):
+    """True only if a RUNNING job certainly has no process left. System mode:
+    the service manager says its unit is gone (its whole cgroup ended).
+    Private mode: no process has the wrapper's pid or is in the job's process
+    group (kill 0 gives ESRCH: this does not depend on what /proc shows,
+    R3-4). A doubt (EPERM, systemctl failing) is False."""
+    if system:
+        return bool(tag) and unit_lookup(unit_name(j["id"], j["attempt"], tag),
+                                         j["uid"])[0] == "gone"
+    for fn, x in ((os.kill, j["pid"]), (os.killpg, j["pgid"])):
+        if x:
+            try:
+                fn(x, 0)
+                return False
+            except ProcessLookupError:
+                pass
+            except OSError:
+                return False
+    return True
+
+
+def drop_info(uid, with_limits=False):
+    """What the wrapper needs to become uid: gid, groups, home, name and (for
+    a job) the limits.conf limits of that user. Raise KeyError if uid has no
+    passwd entry, PermissionError for root (unless GPUQ_ALLOW_ROOT_JOBS)."""
+    allow_root = bool(os.environ.get("GPUQ_ALLOW_ROOT_JOBS"))
+    if uid == 0 and not allow_root:
+        raise PermissionError("jobs and helpers never run as root")
+    pw = pwd.getpwuid(uid)
+    groups = os.getgrouplist(pw.pw_name, pw.pw_gid)
+    d = {"uid": uid, "gid": pw.pw_gid, "groups": groups, "home": pw.pw_dir,
+         "user": pw.pw_name, "allow_root": allow_root and uid == 0}
+    if uid == os.getuid() != 0:  # private mode: keep this user's own home
+        d.update(home=os.environ.get("HOME", pw.pw_dir))
+    if with_limits:
+        lim = limits.for_user(limits.read_rules(), pw.pw_name, uid, pw.pw_gid, groups)
+        d["limits"] = {k: list(v) for k, v in lim.items()}
+    return d
+
+
+def wake():
+    """Wake the private scheduler now. Harmless if it is not running."""
+    try:
+        fd = os.open(os.path.join(store.home(), "wake.fifo"), os.O_WRONLY | os.O_NONBLOCK)
+    except OSError:
+        return
+    try:
+        os.write(fd, b"x")
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def find_wrappers():
+    """{(job id, attempt): pid} of the job wrappers that run now, from their
+    exact command line: python -I WRAP run --job=ID.ATTEMPT."""
+    out = {}
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        try:
+            argv = osread.read_bytes(f"/proc/{name}/cmdline").split(b"\0")[:-1]
+        except OSError:
+            continue
+        if (len(argv) == 5 and argv[1:4] == [b"-I", WRAP.encode(), b"run"]
+                and argv[4].startswith(b"--job=")):
+            m = re.fullmatch(rb"--job=(\d+)\.(\d+)", argv[4])
+            try:  # the same program the daemon starts, not a look-alike
+                exe = os.readlink(f"/proc/{name}/exe")
+            except OSError:
+                continue
+            if m and exe.removesuffix(" (deleted)") == os.path.realpath(sys.executable):
+                out[(int(m[1]), int(m[2]))] = int(name)
+    return out
+
+
+def kill_helper(p):
+    """SIGKILL a helper's own process group (it was started with setsid)."""
+    if p.pid > 1 and p.pid != os.getpgrp():
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+
+def raise_nofile():
+    """More file descriptors for the daemon: one pidfd per job, sockets."""
+    import resource
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    want = hard if hard != resource.RLIM_INFINITY else 1 << 16
+    try:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (max(soft, min(want, 1 << 20)), hard))
+    except (ValueError, OSError):
+        pass
+
+
+# ---------------------------------------------------------------- daemon
+
+class Scheduler:
+    """One loop that admits jobs and starts, watches and reaps them: every
+    user's jobs in system mode (each started as its owner), the user's own jobs
+    in private mode. One job's bad data never stops the loop: each job is
+    handled in its own try block, and a job that cannot be handled fails alone.
+    The loop never waits for a process that a user controls: wrappers and
+    helpers get their input in a memfd, helpers answer into a memfd, and the
+    loop collects the answers in a later tick (a helper that is too slow, for
+    example stopped with SIGSTOP by its owner, is killed after its deadline)."""
+
+    def __init__(self, system=None):
+        self.system = store.system_mode() if system is None else system
+        self.uid = os.getuid()
+        self.db = store.connect()
+        self.children, self.prev_stat = [], {}
+        self.last_tick_s, self._gpus = 0.0, None
+        self.pidfds, self.read_fail = {}, {}
+        self.helpers = {}  # (what, uid or job id) -> running helper (dict)
+        self.recovering, self.recover_fail = set(), {}  # STARTING rows from a crash
+        self.backoff = {}   # job id -> (launch tries, not before: monotonic s)
+        self.released = set()  # starving jobs whose barrier ended (logged once)
+        self.notes = {}        # uid -> [notification], one notify helper per user
+        # System mode: units being started (systemd-run runs off the loop, R5-8):
+        # job id -> {"p": Popen, "fd": pidfd, "path": launch file, "unit", "end"}
+        self.launching, self.last_sweep = {}, 0.0
+        self.ran = set()  # STARTING jobs whose unit certainly started: never requeued
+        self.sd_fault = {}  # job id -> systemd-run faults (not shortages) so far
+        self.sweeping = None  # the running `systemctl list-units` of a sweep
+        # Every systemctl call of the loop runs off it (D6-1): unit states are
+        # asked with ask() and answered in a later tick (one `systemctl show`
+        # for many units at a time); stops never wait.
+        self.want = {}         # job id -> (unit, uid): states to ask
+        self.answers = {}      # job id -> unit_verdict answer, not used yet
+        self.showing = None    # the running `systemctl show` (dict)
+        self.stopping = []     # running `systemctl stop --no-block` calls
+        self.launch_done = {}  # job id -> (systemd-run exit code, its stderr, unit)
+        self.pending_res = {}  # job id -> exit record of a recovered job, settled
+        #                        after a fresh lookup of its unit (R5-3)
+        self.next_check = {}   # uid -> monotonic time of its next trigger check
+        self.tag = store.unit_tag(self.db) if self.system else None
+        if self.system:  # an optional check: a warning, never a refusal to start (R8-2)
+            try:
+                why = proc_mount_problem(read_mountinfo(), set(os.getgroups()) | {os.getegid()})
+            except Exception as e:  # noqa: BLE001
+                why = f"cannot check how /proc is mounted: {e!r}"
+            if why:
+                print(f"[gpuq] warning: {why}", file=sys.stderr, flush=True)
+        if not cpu_pool(self.db):
+            raise store.StateError(
+                f"no CPU core is left for jobs: the core pool ({store.get_config(self.db, 'cores', '') or 'the cores this process may use: ' + compact(START_CPUS)}) "
+                "minus the reserved cores is empty. Fix it with gq cores POOL --reserve SET")
+        self.wake_r, self.wake_w = os.pipe()  # anything written here wakes the loop
+        os.set_blocking(self.wake_r, False)
+        os.set_blocking(self.wake_w, False)
+        self.topo = topology()
+        self.reconcile()
+        for j in self.mine("state='RUNNING'"):
+            live = gpu.liveness(j["pid"], j["pstart"])
+            if live == "alive":
+                self.watch(j)
+                store.event(self.db, "ADOPT", j["id"], pid=j["pid"], gpus=j["gpus"],
+                            cpus=j["cpus"])
+            if j["reason"] == CANCEL_MARK and live != "dead":
+                # The process that cancelled died before its stop was sent (R9-3):
+                # the job runs on, so the cancel did not happen. A wrapper that is
+                # certainly dead keeps the mark (the stop may have ended it).
+                self.db.execute("UPDATE jobs SET reason=NULL WHERE id=? AND state='RUNNING' "
+                                "AND reason=?", (j["id"], CANCEL_MARK))
+                print(f"[gpuq] job {j['id']}: an unfinished cancel was dropped (the job "
+                      "still runs); cancel it again if you want", file=sys.stderr, flush=True)
+
+    def reconcile(self):
+        """At startup: rows that an earlier daemon left between admission and
+        RUNNING (it stopped in between). ADMITTED rows go back to PENDING. A
+        STARTING row whose wrapper runs is adopted as RUNNING: never a second
+        copy. System mode finds it by its systemd unit name
+        (gpuq-TAG-ID-ATTEMPT.service in the owner's slice; only root can
+        create such a unit);
+        private mode by the wrapper's exact command line and program (the same
+        user's process, so /proc/PID/exe can be read). A STARTING row without
+        a wrapper may have run and ended already: its exit file is read first
+        (as the owner, in the recover phase); only if there is none does the
+        job go back to PENDING, with the next attempt number."""
+        for j in self.mine("state='ADMITTED'"):
+            self.requeue(j, "ADMITTED")
+        starting = self.mine("state='STARTING'")
+        found = find_wrappers() if starting and not self.system else {}
+        for j in starting:
+            if self.system:
+                self.recovering.add(j["id"])  # its unit is looked up off the loop (D6-1)
+                continue
+            pid = found.get((j["id"], int(j["attempt"])))
+            uids = proc_uids(pid) if pid else None
+            st = gpu.stat_or_none(pid) if pid else None
+            if not (pid and st and uids and set(uids) <= {0, j["uid"]} and st["pgid"] == pid):
+                self.recovering.add(j["id"])
+                continue
+            self.set_running(j, pid, st["start"], "ADOPT")
+
+    def exit_path(self, j):
+        return os.path.join(store.user_base(j["uid"]), "run",
+                            f"{int(j['id'])}.{int(j['attempt'])}.exit")
+
+    def set_running(self, j, pid, pstart, kind):
+        """STARTING -> RUNNING with the wrapper's pid (it leads the job's
+        session). True if the row changed."""
+        if self.db.execute("UPDATE jobs SET state='RUNNING', start_ts=COALESCE(start_ts,?),"
+                           " pid=?, pgid=?, pstart=?, exitf=?, reason=NULL WHERE id=? AND "
+                           "state='STARTING'", (time.time(), pid, pid, pstart, self.exit_path(j),
+                                                j["id"])).rowcount:
+            store.event(self.db, kind, j["id"], pid=pid, gpus=j["gpus"], cpus=j["cpus"],
+                        attempt=int(j["attempt"]))
+            return True
+        return False
+
+    def unit(self, j):
+        return unit_name(j["id"], j["attempt"], self.tag)
+
+    def adopt_unit(self, j, what):
+        """System mode: if the job's unit runs (in its owner's slice, R5-6),
+        record its main process (the wrapper) as RUNNING. what: the answer
+        of a lookup (unit_verdict). True if adopted."""
+        what, pid = what
+        st = gpu.stat_or_none(pid) if what == "running" else None
+        if not st:
+            return False
+        if self.set_running(j, pid, st["start"], "ADOPT"):
+            self.watch(dict(j, pid=pid, pstart=st["start"]))
+        return True
+
+    def requeue(self, j, frm, reason="requeued after a daemon restart"):
+        """Back to PENDING with the next attempt number (a new exit file name:
+        nothing an earlier start wrote is read as this run's result)."""
+        if self.db.execute("UPDATE jobs SET state='PENDING', gpus=NULL, cpus=NULL, admit_ts=NULL,"
+                           " pid=NULL, pgid=NULL, pstart=NULL, exitf=NULL, attempt=attempt+1,"
+                           " reason=? WHERE id=? AND state=?", (reason, j["id"], frm)
+                           ).rowcount:
+            store.event(self.db, "REQUEUE", j["id"], was=frm)
+
+    def recover(self):
+        """STARTING rows left by a crash, without a wrapper: read their exit
+        files through one read-exit helper per owner (collected later). In
+        system mode the unit is looked up first (off the loop, D6-1)."""
+        if not self.recovering:
+            return
+        rows = self.mine(f"state='STARTING' AND id IN ({','.join('?' * len(self.recovering))})",
+                         tuple(self.recovering))
+        self.recovering &= {j["id"] for j in rows}
+        reading = {jid for (what, _), h in self.helpers.items() if what == "recover"
+                   for jid in h["ctx"]}
+        by_uid = {}
+        for j in rows:
+            jid = j["id"]
+            if jid in self.launching or jid in self.launch_done or jid in reading:
+                continue  # systemd-run, or the exit file helper, still runs: wait
+            if self.system:
+                what = self.answer(jid, self.unit(j), j["uid"])
+                if what is None:  # asked: answered in a later tick
+                    continue
+                if self.adopt_unit(j, what):  # its unit runs: adopted
+                    self.recovering.discard(jid)
+                    self.pending_res.pop(jid, None)
+                    continue
+                if what[0] == "unknown":  # no requeue on a doubt (R5-3): ask again
+                    self.ask(jid, self.unit(j), j["uid"])
+                    continue
+                if jid in self.pending_res:  # the exit file was read, the unit is gone
+                    self.settle(j, self.pending_res.pop(jid))
+                    continue
+            by_uid.setdefault(j["uid"], []).append(j)
+        for uid, js in by_uid.items():
+            if ("recover", uid) in self.helpers:
+                continue
+            paths = [self.exit_path(j) for j in js]
+            try:
+                self.start_helper(("recover", uid), "read-exit", uid, paths,
+                                  [j["id"] for j in js])
+            except (KeyError, PermissionError) as e:  # the owner cannot be run as
+                ran = [j["id"] for j in js if j["id"] in self.ran]
+                self.got_recovered(ran, [{"rc": None, "error": "cannot read the exit file "
+                                          f"({type(e).__name__})"}] * len(ran))
+                for j in js:
+                    if j["id"] not in self.ran:
+                        self.recovering.discard(j["id"])
+                        self.requeue(j, "STARTING")
+            except Exception as e:  # noqa: BLE001 - e.g. fork failed: next tick
+                print(f"[gpuq] recover uid {uid}: {e!r}", file=sys.stderr, flush=True)
+
+    def got_recovered(self, ids, ans):
+        """The answer of a recover helper. In system mode it is settled only
+        after the service manager says again (a fresh lookup) that the unit
+        is gone (R5-3); private mode settles it now."""
+        recs = exit_records(ids, ans)
+        for k, jid in enumerate(ids):
+            rows = self.mine("id=? AND state='STARTING'", (jid,))
+            if not rows:
+                self.recovering.discard(jid)
+                continue
+            j = rows[0]
+            res = recs[k]
+            if self.system:
+                self.pending_res[jid] = res
+                self.ask(jid, self.unit(j), j["uid"])
+                continue
+            self.settle(j, res)
+
+    def settle(self, j, res):
+        """A valid exit record: the job ran and ended; record it (never run it
+        again). None there: requeue. No answer (3 times): requeue."""
+        jid = j["id"]
+        if res is None:
+            n = self.recover_fail[jid] = self.recover_fail.get(jid, 0) + 1
+            if n < 3:
+                return
+        self.recovering.discard(jid)
+        self.recover_fail.pop(jid, None)
+        if jid in self.ran:  # it started: finish it as reap would, never run it again
+            self.ran.discard(jid)
+            if res is None:
+                res = {"rc": None, "error": "cannot read the exit file (the helper did "
+                                            "not answer)"}
+        elif res is None or res.get("missing"):
+            self.requeue(j, "STARTING")
+            return
+        if self.db.execute("UPDATE jobs SET state='RUNNING', start_ts=COALESCE(start_ts,?) "
+                           "WHERE id=? AND state='STARTING'", (time.time(), jid)).rowcount:
+            store.event(self.db, "RECOVER", jid)
+            self.end_dead(dict(j, state="RUNNING"), None if res.get("missing") else res)
+
+    # ---- the service manager, off the loop (D6-1)
+    def ask(self, jid, unit, uid):
+        """Ask for the state of a job's unit; a fresh answer (from a
+        `systemctl show` started after this call) comes in a later tick."""
+        self.answers.pop(jid, None)
+        self.want[jid] = (unit, uid)
+
+    def answer(self, jid, unit, uid):
+        """The answer for jid's unit (unit_verdict), or None: then it is
+        asked, unless it already is."""
+        a = self.answers.pop(jid, None)
+        busy = self.showing is not None and jid in self.showing["ids"]
+        if a is None and jid not in self.want and not busy:
+            self.want[jid] = (unit, uid)
+        return a
+
+    def sd_poll(self):
+        """Collect the systemctl calls that ended (killing those past 10 s:
+        then every answer is "unknown"), and start one `systemctl show` for
+        the units asked meanwhile. Never waits."""
+        import tempfile
+        now = time.monotonic()
+        for c in list(self.stopping):
+            if c["p"].poll() is None and now < c["end"]:
+                continue
+            if c["p"].poll() is None:
+                c["p"].kill()
+                c["p"].wait()
+            self.stopping.remove(c)
+        S = self.showing
+        if S is not None:
+            if S["p"].poll() is None and now < S["end"]:
+                return
+            if S["p"].poll() is None:
+                S["p"].kill()
+                S["p"].wait()
+            self.showing = None
+            S["out"].seek(0)
+            text = osread.text(S["out"].read(1 << 20))
+            S["out"].close()
+            if S["fd"] is not None:
+                os.close(S["fd"])
+            kvs = parse_show(text, len(S["batch"])) if S["p"].returncode == 0 else None
+            for k, (jid, unit, uid) in enumerate(S["batch"]):
+                if jid not in self.want:  # asked again meanwhile: wait for that answer
+                    self.answers[jid] = unit_verdict(kvs[k], uid) if kvs else ("unknown", 0)
+        if not self.want:
+            return
+        batch = [(jid, u, uid) for jid, (u, uid) in list(self.want.items())[:256]]
+        out = tempfile.TemporaryFile()
+        try:
+            p = subprocess.Popen([systemctl_path(), "show", SHOW_PROPS, *[u for _, u, _ in batch]],
+                                 env=FIXED_ENV, cwd="/", stdin=subprocess.DEVNULL, stdout=out,
+                                 stderr=subprocess.DEVNULL)
+        except OSError:
+            out.close()
+            raise
+        for jid, _, _ in batch:
+            del self.want[jid]
+        try:
+            fd = pidfd_open(p.pid)
+        except OSError:
+            fd = None
+        self.showing = {"p": p, "out": out, "fd": fd, "end": now + 10, "batch": batch,
+                        "ids": {jid for jid, _, _ in batch}}
+
+    def stop_units(self, units):
+        """systemctl stop --no-block for these units, off the loop (D6-1). If
+        it fails, the sweep stops orphan job units later; helper units end
+        by their RuntimeMaxSec."""
+        if not units:
+            return
+        try:
+            p = subprocess.Popen([systemctl_path(), "stop", "--no-block", *units],
+                                 env=FIXED_ENV, cwd="/", stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError as e:
+            print(f"[gpuq] systemctl stop: {e!r}", file=sys.stderr, flush=True)
+            return
+        self.stopping.append({"p": p, "end": time.monotonic() + 10})
+
+    def mine(self, where, args=()):
+        """Rows this process may execute: any uid in system mode, else only its own."""
+        q = f"SELECT * FROM jobs WHERE ({where})"
+        if not self.system:
+            q, args = q + " AND uid=?", tuple(args) + (self.uid,)
+        return [dict(r) for r in self.db.execute(q + " ORDER BY prio DESC, seq", args)]
+
+    def gpus_now(self):
+        if self._gpus is None:
+            self._gpus = gpu.read_gpus()
+        return self._gpus
+
+    def safe(self, j, what, fn, *a):
+        """Run fn for one job. An error fails that job (if it is not running)
+        and the loop goes on. The error path itself cannot raise."""
+        try:
+            return fn(*a)
+        except Exception as e:  # noqa: BLE001 - isolate one job's failure
+            try:
+                print(f"[gpuq] job {j['id']} {what}: {e!r}", file=sys.stderr, flush=True)
+                states = ("ADMITTED", "STARTING")
+                if what == "reap":
+                    return  # a running job stays RUNNING (its end is checked again)
+                reason = f"{what} error: {type(e).__name__}"
+                if self.db.execute(
+                        f"UPDATE jobs SET state='FAILED', end_ts=?, reason=? WHERE id=? AND "
+                        f"state IN ({','.join('?' * len(states))})",
+                        (time.time(), reason, j["id"], *states)).rowcount:
+                    store.event(self.db, "FAIL", j["id"], reason=reason.replace(" ", "_"))
+            except Exception as e2:  # noqa: BLE001
+                print(f"[gpuq] job {j.get('id')} {what}: error path: {e2!r}",
+                      file=sys.stderr, flush=True)
+
+    def phase(self, name, fn, *a):
+        """Run one phase of a tick; an error in it never stops the others."""
+        try:
+            return fn(*a)
+        except Exception as e:  # noqa: BLE001
+            print(f"[gpuq] tick {name}: {e!r}", file=sys.stderr, flush=True)
+
+    def tick(self):
+        self._gpus = None
+        self.children = [p for p in self.children if p.poll() is None]
+        if self.system:
+            self.phase("systemd", self.sd_poll)
+        if self.launching or self.launch_done:
+            self.phase("launched", self.launched)
+        if self.system and (self.sweeping is not None or
+                            time.monotonic() - self.last_sweep > env_float("GPUQ_SWEEP_S", 300)):
+            self.phase("sweep", self.sweep)
+        self.phase("recover", self.recover)
+        self.phase("collect", self.collect)
+        self.phase("reap", self.reap)
+        self.phase("triggers", self.check_triggers)
+        self.phase("admit", self.admit)
+        for j in self.phase("launch", self.mine, "state='ADMITTED'") or []:
+            self.safe(j, "launch", self.launch, j)
+        running = self.phase("measure", self.mine, "state='RUNNING'")
+        if running:
+            self.phase("measure", self.measure, running)
+        if self.notes:
+            self.phase("notify", self.send_notes)
+        if self.system and self.want and self.showing is None:
+            self.phase("systemd", self.sd_poll)  # ask now what this tick wants to know
+
+    def admit(self):
+        db, now = self.db, time.time()
+        cur = cpu_times()  # sampled every tick, so load is known at admission time
+        busy = busy_cpus(self.prev_stat, cur)
+        self.prev_stat = cur
+        mono = time.monotonic()
+        pending = [j for j in order_pending(db)
+                   if self.backoff.get(j["id"], (0, 0))[1] <= mono]
+        if not pending:
+            return
+        gpus = self.gpus_now()
+        pool, _, _ = live_pool(db, gpus, busy, self.topo)
+        released, barriers = [], load_barriers(db)
+        before = dict(barriers)
+        picks, reasons = choose(pending, pool, allowed_gpus(db, gpus), live_dep(db), now,
+                                released, barriers)
+        for (uid, key), t in barriers.items():
+            if before.get((uid, key)) != t:
+                db.execute("INSERT INTO barriers(uid, key, start) VALUES(?,?,?) ON CONFLICT"
+                           "(uid, key) DO UPDATE SET start=excluded.start", (uid, key, t))
+        for jid in set(released) - self.released:
+            self.released.add(jid)
+            store.event(db, "BARRIER_RELEASED", jid,
+                        after_s=int(env_float("GPUQ_BARRIER_MAX", 4 * 3600)))
+        for jid, why in reasons.items():
+            if why.startswith("dependency"):
+                if db.execute("UPDATE jobs SET state='FAILED', end_ts=?, reason=? "
+                              "WHERE id=? AND state='PENDING'", (now, why, jid)).rowcount:
+                    store.event(db, "FAIL", jid, reason=why.replace(" ", "_"))
+            else:
+                db.execute("UPDATE jobs SET reason=? WHERE id=? AND reason IS NOT ?",
+                           (why, jid, why))
+        for j, g, c in picks:
+            if db.execute("UPDATE jobs SET state='ADMITTED', gpus=?, cpus=?, mem_mb=?, "
+                          "admit_ts=?, reason=NULL WHERE id=? AND state='PENDING'",
+                          (",".join(map(str, g)), ",".join(map(str, sorted(c))),
+                           j["mem_mb"], now, j["id"])).rowcount:
+                store.event(db, "ADMIT", j["id"], gpus=",".join(map(str, g)))
+
+    # ---- helpers: wrap.py <what> as the owner, collected in a later tick
+    def start_helper(self, key, what, uid, data, ctx):
+        """Start wrap.py <what> for uid; the loop never waits for it. Raise on
+        failure. System mode: as a transient service in the owner's slice
+        (start_helper_unit). Private mode: a child in a new session; its input
+        is a sealed memfd, its answer goes to a memfd."""
+        if self.system:
+            return self.start_helper_unit(key, what, uid, data, ctx)
+        inp = sealed_memfd(json.dumps({"drop": drop_info(uid, with_limits=True),
+                                       "data": data}).encode())
+        out = memfd_create("gpuq-answer", MFD_CLOEXEC)
+        try:
+            p = subprocess.Popen([sys.executable, "-I", WRAP, what], cwd="/", env=FIXED_ENV,
+                                 stdin=inp, stdout=out, stderr=subprocess.DEVNULL,
+                                 start_new_session=True)
+        except BaseException:
+            os.close(out)
+            raise
+        finally:
+            os.close(inp)
+        try:
+            fd = pidfd_open(p.pid)
+        except OSError:
+            fd = None
+        self.helpers[key] = dict(p=p, out=out, fd=fd, what=what, ctx=ctx,
+                                 end=time.monotonic() + HELPER_DEADLINE[what])
+
+    def start_helper_unit(self, key, what, uid, data, ctx):
+        """System mode: nothing of a user runs in gpuq.service (R6-1). A helper
+        (read-exit, check, notify: it runs as the user, and notify runs the
+        user's own command) is a transient service in user-UID.slice, started
+        by the service manager like a job: the user's slice limits and
+        limits.conf apply, it is killed as a whole cgroup when it ends or
+        after RuntimeMaxSec (its deadline), and its fixed name
+        gpuq-TAG-WHAT-UID.service allows one per user and kind at a time
+        (also across a daemon restart: systemd refuses a second unit of that
+        name). Its input is a root-only file opened by the manager as stdin,
+        its answer a root-only file opened as stdout. Only `systemd-run
+        --wait` (a fixed program) runs here, as our child: its end wakes the
+        loop, which then reads the answer file."""
+        folder = os.path.join(store.home(), "helper")
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+        # A fresh input and answer name for each start (R7-D7): an older
+        # unit of this name that the manager starts late finds its own
+        # input removed (it fails to start) and never reads this batch.
+        # No helper of this key runs now, so every older file goes.
+        prefix = f"{key[0]}-{int(uid)}-"
+        for name in os.listdir(folder):
+            if name.startswith(prefix):
+                self.remove_launch_file(os.path.join(folder, name))
+        base = os.path.join(folder, prefix + os.urandom(8).hex())
+        inp, outp = base + ".in", base + ".out"
+        data = json.dumps({"drop": drop_info(uid, with_limits=True), "data": data}).encode()
+        fd = os.open(inp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        deadline = HELPER_DEADLINE[what]
+        unit = f"gpuq-{self.tag}-{key[0]}-{int(uid)}.service"
+        argv = [systemd_run(), "--wait", "--quiet", "--collect", "--no-ask-password",
+                "--service-type=exec", f"--unit={unit}", f"--slice=user-{int(uid)}.slice",
+                "-p", f"RuntimeMaxSec={int(deadline)}", "-p", f"StandardInput=file:{inp}",
+                "-p", f"StandardOutput=truncate:{outp}", "-p", "StandardError=null", "--",
+                sys.executable, "-I", WRAP, what]
+        try:
+            p = subprocess.Popen(argv, env=FIXED_ENV, cwd="/", stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except BaseException:
+            self.remove_launch_file(inp)
+            raise
+        try:
+            pfd = pidfd_open(p.pid)
+        except OSError:
+            pfd = None
+        self.helpers[key] = dict(p=p, out=None, fd=pfd, what=what, ctx=ctx, unit=unit,
+                                 inp=inp, outp=outp, end=time.monotonic() + deadline + 15)
+
+    def collect(self):
+        """Take the answers of the helpers that ended; kill those past their deadline."""
+        now = time.monotonic()
+        for key, h in list(self.helpers.items()):
+            started = True
+            if h["p"].poll() is None:
+                if now < h["end"]:
+                    continue
+                if "unit" in h:  # our systemd-run --wait; the unit is stopped
+                    h["p"].kill()
+                    h["p"].wait()
+                    self.stop_units([h["unit"]])
+                else:
+                    kill_helper(h["p"])  # stopped or too slow: its owner's problem only
+                    if h["p"].poll() is None:
+                        h["end"] = now + 1.0  # not gone yet: look again next tick
+                        continue
+                ans = None
+            elif "unit" in h:
+                try:  # no answer file: the unit never started (e.g. one of that name runs)
+                    with open(h["outp"], "rb") as f:
+                        raw = f.read(OUT_LIMIT)
+                except OSError:
+                    raw, started = b"", False
+                ans = decode_answer(raw)
+            else:
+                ans = decode_answer(os.pread(h["out"], OUT_LIMIT, 0))
+            del self.helpers[key]
+            if "unit" in h:
+                self.remove_launch_file(h["inp"])
+                self.remove_launch_file(h["outp"])
+            else:
+                os.close(h["out"])
+            if h["fd"] is not None:
+                os.close(h["fd"])
+            if not started:  # tried again in a later tick, never counted as an answer
+                if key[0] == "notify" and h["ctx"]:
+                    self.notes[key[1]] = h["ctx"] + self.notes.get(key[1], [])
+                continue
+            handler = {"read-exit": self.got_exits, "check": self.got_checks,
+                       "recover": self.got_recovered}.get(key[0])
+            if handler:
+                self.phase(key[0], handler, h["ctx"], ans)
+
+    def got_checks(self, ids, ans):
+        for jid, good in zip(ids, ans if isinstance(ans, list) else []):
+            if good is True:
+                self.db.execute("UPDATE jobs SET trig_ok=1 WHERE id=? AND trig_ok=0", (jid,))
+
+    # ---- triggers: checked by a helper that runs as the owner, never blocking the loop
+    def check_triggers(self):
+        jobs = self.mine("state IN ('PENDING','HELD') AND trig_ok=0 AND "
+                         "(when_file IS NOT NULL OR when_log IS NOT NULL)")
+        by_uid = {}
+        for j in jobs:
+            by_uid.setdefault(j["uid"], []).append(j)
+        now = time.monotonic()
+        for uid, js in by_uid.items():
+            if ("check", uid) in self.helpers or now < self.next_check.get(uid, 0):
+                continue
+            if self.system:  # a check is a transient unit: not more often than this
+                self.next_check[uid] = now + env_float("GPUQ_CHECK_S", 10)
+            try:
+                self.start_helper(("check", uid), "check", uid,
+                                  [{"file": j["when_file"], "log": j["when_log"]} for j in js],
+                                  [j["id"] for j in js])
+            except Exception as e:  # noqa: BLE001 - this user's triggers wait
+                print(f"[gpuq] trigger check for uid {uid}: {e!r}", file=sys.stderr, flush=True)
+
+    def fail(self, j, reason, frm="STARTING"):
+        reason = store.clip(reason, 1024)
+        if self.db.execute("UPDATE jobs SET state='FAILED', end_ts=?, reason=? "
+                           "WHERE id=? AND state=?", (time.time(), reason, j["id"], frm)
+                           ).rowcount:
+            store.event(self.db, "FAIL", j["id"], reason=reason.replace(" ", "_"))
+
+    def launch(self, j):
+        """Start an admitted job as its owner. Refuse anything not provably theirs."""
+        db, uid = self.db, j["uid"]
+        if not self.system and uid != self.uid:
+            return  # never execute another user's row
+        if not db.execute("UPDATE jobs SET state='STARTING' WHERE id=? AND state='ADMITTED'",
+                          (j["id"],)).rowcount:
+            return
+        j["state"] = "STARTING"
+        spec = store.load_spec(j["id"], uid)
+        if not spec:
+            return self.fail(j, "refused: no private command file for this job and uid")
+        if uid == 0 and not os.environ.get("GPUQ_ALLOW_ROOT_JOBS"):
+            return self.fail(j, "refused: jobs as root are not allowed")
+        try:
+            drop = drop_info(uid, with_limits=True)
+        except KeyError:
+            return self.fail(j, f"refused: uid {uid} has no passwd entry")
+        gpus, cpus, attempt = ints(j["gpus"]), j["cpus"] or "", int(j["attempt"])
+        # The user's environment, exactly as captured (also its unset
+        # HOME/USER/LOGNAME, like `env -u HOME`): only for the job's command,
+        # after the drop. gpuq adds only where the job runs (the GPUs, and
+        # GPUQ_JOB_ID for information), and the thread counts if asked to.
+        env = dict(spec["env"])
+        if cpus and spec.get("threads"):
+            for k in ("OMP_NUM_THREADS", "MKL_NUM_THREADS"):
+                env.setdefault(k, str(len(cpus.split(","))))
+        order = env.get("CUDA_DEVICE_ORDER")
+        if order in (None, "PCI_BUS_ID"):  # nvidia-smi numbers = PCI bus order
+            env.update(CUDA_VISIBLE_DEVICES=",".join(map(str, gpus)),
+                       CUDA_DEVICE_ORDER="PCI_BUS_ID")
+        else:  # the user's own order: name the GPUs by UUID, which any order maps
+            info = self.gpus_now()
+            uuids = [str((info.get(g) or {}).get("uuid") or "") for g in gpus]
+            if not all(re.fullmatch(r"(GPU|MIG)-[\w-]+", u) for u in uuids):
+                return self.fail(j, f"refused: CUDA_DEVICE_ORDER={order} is set and the UUID "
+                                    f"of GPU {j['gpus']} is unknown; unset CUDA_DEVICE_ORDER "
+                                    "or set it to PCI_BUS_ID"[:300])
+            env["CUDA_VISIBLE_DEVICES"] = ",".join(uuids)
+        env["GPUQ_JOB_ID"] = str(j["id"])
+        exitf = self.exit_path(j)
+        wspec = dict(uid=uid, cmd=spec["cmd"], env=env, exitf=exitf, cpus=cpus, log=spec["log"],
+                     allow_root=drop["allow_root"],
+                     out=spec.get("out"), err=spec.get("err"), umask=spec["umask"],
+                     cwd=spec["cwd"], expect=spec["expect"], rlimits=spec.get("rlimits"),
+                     free_port=spec.get("free_port"), free_env=spec.get("free_env"),
+                     nice=spec.get("nice"),
+                     unit=self.unit(j) if self.system else None,
+                     header=f"job {j['id']} attempt {attempt} gpus={j['gpus']} "
+                            f"cpus={cpus or '-'}")
+        data = json.dumps({"drop": drop, "data": wspec}).encode()
+        if self.system:
+            return self.launch_unit(j, data)
+        return self.launch_child(j, data)
+
+    def launch_child(self, j, data):
+        """Private mode: the wrapper is our child, in a new session."""
+        attempt = int(j["attempt"])
+        try:
+            inp = sealed_memfd(data)
+        except OSError as e:
+            return self.launch_later(j, e)
+        argv = [sys.executable, "-I", WRAP, "run", f"--job={int(j['id'])}.{attempt}"]
+        try:  # Popen returns at exec: it never waits for the user's process
+            p = subprocess.Popen(argv, env=FIXED_ENV, cwd="/", stdin=inp,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                 start_new_session=True)
+        except OSError as e:
+            return self.launch_later(j, e)
+        except Exception as e:  # noqa: BLE001
+            return self.fail(j, f"launch error: {e}"[:200])
+        finally:
+            os.close(inp)
+        self.backoff.pop(j["id"], None)
+        self.children.append(p)
+        try:
+            st = gpu.stat_or_none(p.pid)
+            ok = self.set_running(j, p.pid, st["start"] if st else "", "START")
+        except BaseException:
+            kill_group(p.pid, 2)  # never leave a process that no row tracks
+            raise
+        if not ok:  # cancelled while starting
+            kill_group(p.pid, 2)
+            return
+        try:
+            self.pidfds[p.pid] = pidfd_open(p.pid)
+        except OSError:
+            pass
+
+    def launch_unit(self, j, data):
+        """System mode: the job runs as its own transient systemd service in
+        the owner's slice (user-UID.slice), forked by the service manager, not
+        by this daemon. So it inherits nothing of gpuq.service (its sandbox,
+        NoNewPrivileges, capability bounding set, cgroup and task budget), and
+        `systemctl kill` reaches every process of its cgroup. The wrapper runs
+        as root inside the unit (fixed program, -I, the manager's clean
+        environment) and drops to the owner first, as before. Its input is a
+        root-only file that the service manager opens as its stdin
+        (StandardInput=file:); it is removed as soon as systemd-run returns.
+        systemd-run runs off the loop (R5-8): it is started here, and the
+        `launched` phase collects it when its pidfd wakes the loop.
+        Sources: systemd-run(1), systemd.exec(5), systemd.service(5),
+        systemd.resource-control(5); see docs/SECURITY.md."""
+        jid, attempt = int(j["id"]), int(j["attempt"])
+        unit = self.unit(j)
+        folder = os.path.join(store.home(), "launch")
+        path = os.path.join(folder, f"{jid}.{attempt}.json")
+        p = None
+        try:
+            os.makedirs(folder, mode=0o700, exist_ok=True)
+            try:
+                os.remove(path)
+            except FileNotFoundError:
+                pass
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+            argv = [systemd_run(), "--quiet", "--collect", "--no-ask-password",
+                    "--service-type=exec", f"--unit={unit}", f"--slice=user-{int(j['uid'])}.slice",
+                    "-p", f"StandardInput=file:{path}", "-p", "StandardOutput=null",
+                    "-p", "StandardError=null", "--",
+                    sys.executable, "-I", WRAP, "run", f"--job={jid}.{attempt}"]
+            p = subprocess.Popen(argv, env=FIXED_ENV, cwd="/", stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            os.set_blocking(p.stderr.fileno(), False)
+            pfd = pidfd_open(p.pid)
+        except OSError as e:
+            if p is not None:  # pidfd_open failed: wait for it here (it is short)
+                self.launching[jid] = {"p": p, "fd": None, "path": path, "unit": unit,
+                                       "end": time.monotonic() + LAUNCH_TIMEOUT}
+                return
+            self.remove_launch_file(path)
+            return self.launch_later(j, e)
+        except Exception as e:  # noqa: BLE001
+            self.remove_launch_file(path)
+            return self.fail(j, f"launch error: {e}"[:200])
+        self.launching[jid] = {"p": p, "fd": pfd, "path": path, "unit": unit,
+                               "end": time.monotonic() + LAUNCH_TIMEOUT}
+
+    def launched(self):
+        """Collect the systemd-run processes that ended, and stop those that
+        take too long. After a timeout the unit may still start later (PID 1
+        keeps the start job that systemd-run queued): the launch file is
+        removed at once (a late start then fails: its stdin file is gone), the
+        unit is stopped by name, and the row stays STARTING until the service
+        manager says the unit is gone (R5-3). The unit's state is asked off
+        the loop (D6-1): a job whose systemd-run ended waits in launch_done
+        for that answer."""
+        for jid, L in list(self.launching.items()):
+            p = L["p"]
+            if p.poll() is None:
+                if time.monotonic() < L["end"]:
+                    continue
+                p.kill()
+                p.wait()
+                self.remove_launch_file(L["path"])
+                self.stop_units([L["unit"]])
+                self.end_launch(jid)
+                self.recovering.add(jid)
+                continue
+            self.remove_launch_file(L["path"])
+            try:
+                err = osread.shown(p.stderr.read() or b"")
+            except OSError:
+                err = ""
+            self.end_launch(jid)
+            self.launch_done[jid] = (p.returncode, err, L["unit"])
+        for jid, (rc, err, unit) in list(self.launch_done.items()):
+            rows = self.mine("id=? AND state='STARTING'", (jid,))
+            if not rows:  # cancelled while it started: stop whatever runs
+                del self.launch_done[jid]
+                self.want.pop(jid, None)
+                self.answers.pop(jid, None)
+                self.stop_units([unit])
+                continue
+            j = rows[0]
+            what = self.answer(jid, unit, j["uid"])
+            if what is None:
+                continue
+            del self.launch_done[jid]
+            pid = what[1]
+            st = gpu.stat_or_none(pid) if what[0] == "running" else None
+            if st:
+                self.backoff.pop(jid, None)
+                if not self.set_running(j, pid, st["start"], "START"):
+                    self.stop_units([unit])
+                    continue
+                self.watch(dict(j, pid=pid, pstart=st["start"]))
+            elif what[0] == "gone" and rc:
+                why = (err.strip().splitlines()[-1:] or [f"exit {rc}"])[0][:150]
+                if rc < 0 or SD_TRANSIENT.search(err):
+                    self.sd_fault.pop(jid, None)
+                    self.launch_later(j, OSError(errno.EAGAIN, f"systemd-run: {why}"))
+                    continue
+                n = self.sd_fault[jid] = self.sd_fault.get(jid, 0) + 1
+                if n >= SD_FAULT_TRIES:
+                    self.sd_fault.pop(jid, None)
+                    self.fail(j, f"launch error: systemd-run: {why}"[:300])
+                    continue
+                self.launch_later(j, OSError(errno.EAGAIN, f"systemd-run: {why}"),
+                                  reason=f"wait: systemd-run failed, try {n} of "
+                                         f"{SD_FAULT_TRIES}")
+            else:  # it ran (maybe it already ended), or no clear answer: recover
+                if rc == 0:
+                    self.ran.add(jid)  # exec done: it ran, so it is never run again
+                self.recovering.add(jid)
+
+    def end_launch(self, jid):
+        L = self.launching.pop(jid, None)
+        if L:
+            if L["fd"] is not None:
+                os.close(L["fd"])
+            try:
+                L["p"].stderr.close()
+            except OSError:
+                pass
+
+    def sweep(self):
+        """System mode, at start and every GPUQ_SWEEP_S (300 s): stop every
+        unit of this install that no live row tracks (same id and attempt,
+        STARTING or RUNNING), for example one that started after a timeout,
+        and remove launch files that no start in progress uses (R5-3). The
+        loop never waits for systemd (L-D5-3): `systemctl list-units` runs as
+        a child whose output goes to a file; a later tick reads it, and one
+        that takes more than 10 s is killed and the sweep is skipped."""
+        if self.sweeping is None:
+            import tempfile
+            out = tempfile.TemporaryFile()
+            try:
+                p = subprocess.Popen([systemctl_path(), "list-units", "--all", "--plain",
+                                      "--no-legend", "--full", f"gpuq-{self.tag}-*"],
+                                     env=FIXED_ENV, cwd="/", stdin=subprocess.DEVNULL,
+                                     stdout=out, stderr=subprocess.DEVNULL)
+            except OSError:
+                out.close()
+                self.last_sweep = time.monotonic()
+                raise
+            self.sweeping = {"p": p, "out": out, "end": time.monotonic() + 10}
+            return
+        S = self.sweeping
+        if S["p"].poll() is None:
+            if time.monotonic() < S["end"]:
+                return
+            S["p"].kill()
+            S["p"].wait()
+        self.sweeping = None
+        self.last_sweep = time.monotonic()
+        S["out"].seek(0)
+        text = osread.text(S["out"].read(1 << 20))
+        S["out"].close()
+        if S["p"].returncode:
+            return
+        live = {(j["id"], int(j["attempt"])) for j in
+                self.mine("state IN ('STARTING','RUNNING')")}
+        orphans = []
+        for ln in text.splitlines():
+            m = UNIT_NAME.fullmatch(ln.split()[0]) if ln.split() else None
+            if not m or m[1] != self.tag:
+                continue
+            jid, attempt = int(m[2]), int(m[3])
+            if (jid, attempt) in live or jid in self.launching or jid in self.launch_done:
+                continue
+            store.event(self.db, "ORPHAN_UNIT", jid, attempt=attempt)
+            orphans.append(ln.split()[0])
+        self.stop_units(orphans[:256])
+        folder = os.path.join(store.home(), "launch")
+        busy = {os.path.basename(L["path"]) for L in self.launching.values()}
+        try:
+            names = os.listdir(folder)
+        except FileNotFoundError:
+            names = []
+        for name in names:
+            if name not in busy:
+                self.remove_launch_file(os.path.join(folder, name))
+
+    @staticmethod
+    def remove_launch_file(path):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+    def launch_later(self, j, e, reason="wait: system busy (cannot start a process now)"):
+        """A shortage of processes, memory or file descriptors (often caused by
+        someone else), or a service manager that cannot start the unit now, is
+        never a reason to fail a job: back to PENDING, tried again after a
+        growing pause (at most 60 s), for as long as it takes. The job's reason
+        says why it waits. Other OS errors fail it."""
+        transient = (errno.EAGAIN, errno.ENOMEM, errno.EMFILE, errno.ENFILE)
+        if e.errno not in transient:
+            return self.fail(j, f"launch error: {e}"[:200])
+        n = self.backoff.get(j["id"], (0, 0))[0] + 1
+        pause = min(60.0, env_float("GPUQ_LAUNCH_BACKOFF", 0.5) * 2 ** min(n - 1, 20))
+        self.backoff[j["id"]] = (n, time.monotonic() + pause)
+        if self.db.execute("UPDATE jobs SET state='PENDING', gpus=NULL, cpus=NULL, "
+                           "admit_ts=NULL, reason=? WHERE id=? AND state='STARTING'",
+                           (reason, j["id"])).rowcount:
+            store.event(self.db, "LAUNCH_RETRY", j["id"], n=n, error=errno.errorcode.get(
+                e.errno, str(e.errno)), pause=f"{pause:g}s")
+
+    def watch(self, j):
+        """Hold a pidfd for a running job's wrapper (any process, not only our
+        child): then its end is certain, even when /proc cannot be read. Open
+        it first, then check the start time, so the fd cannot belong to a
+        newer process with the same number."""
+        if j["pid"] in self.pidfds:
+            return
+        try:
+            fd = pidfd_open(j["pid"])
+        except OSError:
+            return
+        if gpu.liveness(j["pid"], j["pstart"]) == "alive":
+            self.pidfds[j["pid"]] = fd
+        else:
+            os.close(fd)
+
+    def ended(self, j):
+        """True only if the job has certainly ended: its wrapper ended, and no
+        process of its session is left (private mode; a wrapper killed by its
+        owner must not free the cores while its command still runs). In
+        system mode the service manager stops the rest of the unit when the
+        wrapper ends."""
+        fd = self.pidfds.get(j["pid"])
+        if fd is not None:
+            dead = readable(fd)
+        else:
+            dead = gpu.liveness(j["pid"], j["pstart"]) == "dead"
+        if not dead:
+            return False
+        if self.system:
+            return True
+        return not gpu.session_alive(j["pid"])
+
+    def measure(self, running):
+        """Record each running job's GPU memory peak and CPU time (for learning)."""
+        gpus = self.gpus_now()
+        # System mode: also processes of the job's exact unit that left its
+        # session (setsid), as admission counts them (D6-2).
+        job_of = owner_map(gpus, running, self.tag if self.system else None)
+        per = {}
+        for d in gpus.values():
+            for pid, mem in d["apps"]:
+                jid = job_of.get(pid)
+                if jid is not None:
+                    per.setdefault(jid, {}).setdefault(d["index"], 0)
+                    per[jid][d["index"]] += mem
+        # CPU time: system mode reads the unit's own cgroup (every process of
+        # the job, D6-2); otherwise, or if that cannot be read, a scan of
+        # /proc by session, at most every 30 s.
+        unit_cpu = {j["id"]: gpu.unit_cpu(j["uid"], self.unit(j)) for j in running} \
+            if self.system else {}
+        if any(unit_cpu.get(j["id"]) is None for j in running) and \
+                time.monotonic() - getattr(self, "_cpu_t", -1e9) >= 30:
+            self._cpu_t, self._cpu = time.monotonic(), gpu.session_cpu()
+        cpu = getattr(self, "_cpu", {})
+        for j in running:
+            peak = max(per.get(j["id"], {}).values(), default=0)
+            used = unit_cpu.get(j["id"])
+            self.safe(j, "measure", self.db.execute,
+                      "UPDATE jobs SET peak_mb=MAX(COALESCE(peak_mb,0),?), "
+                      "cpu_s=MAX(COALESCE(cpu_s,0),?) WHERE id=?",
+                      (peak, cpu.get(j["pid"], 0) if used is None else used, j["id"]))
+
+    def reap(self):
+        """Jobs whose leader ended: read their exit files, through one read-exit
+        helper per user (as that user), collected in a later tick."""
+        reading = {jid for (what, _), h in self.helpers.items() if what == "read-exit"
+                   for jid in h["ctx"]}
+        by_uid = {}
+        for j in self.mine("state='RUNNING'"):
+            if j["id"] not in reading and self.safe(j, "reap", self.ended, j):
+                by_uid.setdefault(j["uid"], []).append(j)
+        for uid, js in by_uid.items():
+            if ("read-exit", uid) in self.helpers:
+                continue  # the next batch starts when this one is collected
+            paths = [self.exit_path(j) for j in js]
+            try:
+                self.start_helper(("read-exit", uid), "read-exit", uid, paths,
+                                  [j["id"] for j in js])
+            except (KeyError, PermissionError) as e:  # the owner cannot be run as
+                self.got_exits([j["id"] for j in js], None, e)
+            except Exception as e:  # noqa: BLE001 - e.g. fork failed: next tick,
+                # never counted against the job (it may have ended with exit 0)
+                print(f"[gpuq] read-exit for uid {uid}: {e!r}", file=sys.stderr, flush=True)
+
+    def got_exits(self, ids, ans, err=None):
+        """The answer of a read-exit helper: one record per job, or None if a
+        helper that ran gave no answer (then try again; after 5 such answers
+        the job fails). err: the owner cannot be run as (no passwd entry)."""
+        recs = exit_records(ids, ans)
+        for k, jid in enumerate(ids):
+            rows = self.mine("id=? AND state='RUNNING'", (jid,))
+            if not rows:
+                continue
+            j = rows[0]
+            res = recs[k]
+            if res is None:
+                n = self.read_fail[jid] = self.read_fail.get(jid, 0) + 1
+                if n < 5 and not isinstance(err, (KeyError, PermissionError)):
+                    continue  # try again in a later tick
+                why = type(err).__name__ if err else "the helper did not answer"
+                res = {"rc": None, "error": f"cannot read the exit file ({why})"}
+            self.read_fail.pop(jid, None)
+            fd = self.pidfds.pop(j["pid"], None)
+            if fd is not None:
+                os.close(fd)
+            self.end_dead(j, None if res.get("missing") else res)
+
+    def end_dead(self, j, res):
+        """Finish a job whose wrapper has certainly ended. If that fails for
+        any reason (a bad record, a database error), the row still ends:
+        FAILED, "bad exit record", no text of the user's. A job with no
+        process never stays RUNNING (R7-1)."""
+        try:
+            self.finish(j, res)
+            return
+        except Exception as e:  # noqa: BLE001
+            print(f"[gpuq] job {j['id']} finish: {e!r}", file=sys.stderr, flush=True)
+        try:
+            if self.db.in_transaction:
+                self.db.execute("ROLLBACK")
+            if self.db.execute("UPDATE jobs SET state=CASE WHEN reason=? THEN 'CANCELLED' "
+                               "ELSE 'FAILED' END, end_ts=?, exit_code=NULL, reason=CASE "
+                               "WHEN reason=? THEN 'cancelled' ELSE 'bad exit record' END "
+                               "WHERE id=? AND state='RUNNING'",
+                               (CANCEL_MARK, time.time(), CANCEL_MARK, j["id"])).rowcount:
+                store.event(self.db, "FAIL", j["id"], reason="bad_exit_record")
+        except Exception as e:  # noqa: BLE001 - tried again at the next reap
+            print(f"[gpuq] job {j['id']} end: {e!r}", file=sys.stderr, flush=True)
+
+    def finish(self, j, res):
+        """res: the validated exit record (wrap.parse_exit), or None."""
+        db, now = self.db, time.time()
+        res = res if isinstance(res, dict) else {}
+        rc = res.get("rc") if type(res.get("rc")) is int else None
+
+        def end(state, reason):
+            # A row marked by cancel (its stop was being sent) ends CANCELLED:
+            # cancel() records that event (R8-3).
+            reason = None if reason is None else store.clip(reason, 1024)
+            if db.execute("UPDATE jobs SET state=CASE WHEN reason=? THEN 'CANCELLED' ELSE ? "
+                          "END, end_ts=?, exit_code=?, reason=CASE WHEN reason=? THEN "
+                          "'cancelled' ELSE ? END WHERE id=? AND state='RUNNING'",
+                          (CANCEL_MARK, state, now, rc, CANCEL_MARK, reason, j["id"])).rowcount:
+                got = db.execute("SELECT state FROM jobs WHERE id=?", (j["id"],)).fetchone()[0]
+                if got == state:
+                    store.event(db, "END" if state == "DONE" else "FAIL", j["id"], rc=rc,
+                                reason=(reason or "ok").replace(" ", "_"))
+                self.notify(j, got, reason if got == state else "cancelled")
+
+        if rc is None:
+            err = res.get("error")
+            return end("FAILED", err if isinstance(err, str) and err else
+                       "process ended without an exit record")
+        if rc == 0:
+            if res.get("expect_ok") is not True:
+                return end("FAILED", "exit 0 but expected output missing")
+            return end("DONE", None)
+        if res.get("oom") is True and j.get("retry_oom") and not j.get("oom_retried"):
+            # only with --retry-oom: a re-run may repeat side effects. The queue
+            # cap check and the requeue are one transaction (R6-5, R7-4).
+            from . import ops
+            self.gpus_now()  # read nvidia-smi (if not yet) before the write lock
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                marked = db.execute("SELECT reason FROM jobs WHERE id=?", (j["id"],)
+                                    ).fetchone()[0] == CANCEL_MARK
+                if marked:  # a cancel is being sent: never requeue it (R8-3)
+                    end("FAILED", f"exit {rc}")
+                elif ops.queued(db, j["uid"]) >= ops.limit(db, "max_queued", ops.MAX_QUEUED):
+                    end("FAILED", f"exit {rc} (OOM; not retried: your queue is full)")
+                else:
+                    self.retry(j)
+                db.execute("COMMIT")
+            except BaseException:
+                db.execute("ROLLBACK")
+                raise
+            return
+        return end("FAILED", f"exit {rc}" + (" (OOM after retry)" if res.get("oom") else ""))
+
+    def retry(self, j):
+        """Retry once and change exactly one condition: other GPU, or more memory."""
+        allowed = allowed_gpus(self.db, self.gpus_now())
+        prev, pins = ints(j["gpus"]), ints(j["gpu_ids"])
+        others = [g for g in allowed if g not in prev and (not pins or g in pins)]
+        mem, avoid = j["mem_mb"], ""
+        if len(others) >= j["ngpus"]:
+            avoid, change = j["gpus"], f"avoid_gpus={j['gpus']}"
+        else:
+            mem = math.ceil(mem * 1.25)
+            change = f"mem={store.fmt_mem(j['mem_mb'])}->{store.fmt_mem(mem)}"
+        if self.db.execute(
+                "UPDATE jobs SET state='PENDING', attempt=attempt+1, oom_retried=1, avoid=?, mem_mb=?, "
+                "gpus=NULL, cpus=NULL, pid=NULL, pgid=NULL, start_ts=NULL, admit_ts=NULL, "
+                "exitf=NULL, reason='retry after OOM' WHERE id=? AND state='RUNNING'",
+                (avoid, mem, j["id"])).rowcount:
+            store.event(self.db, "RETRY", j["id"], cause="OOM", change=change)
+
+    def notify(self, j, state, reason):
+        """Queue a notification for the owner. The notify phase runs at most
+        one notify helper per user (as that user), with up to 10 queued
+        notifications; the helper reads the owner's prefs itself."""
+        info = {"id": j["id"], "name": j["name"], "state": state,
+                "reason": store.clip(reason or "", 300), "gpus": j["gpus"] or ""}
+        q = self.notes.setdefault(j["uid"], [])
+        q.append(info)
+        del q[:-NOTIFY_QUEUE]
+
+    def send_notes(self):
+        for uid in list(self.notes):
+            if ("notify", uid) in self.helpers or not self.notes[uid]:
+                continue
+            batch = self.notes[uid][:10]
+            try:
+                self.start_helper(("notify", uid), "notify", uid, batch, batch)
+            except (KeyError, PermissionError):
+                pass  # no such user any more: drop them
+            except Exception as e:  # noqa: BLE001 - e.g. fork failed: next tick
+                print(f"[gpuq] notify uid {uid}: {e!r}", file=sys.stderr, flush=True)
+                continue
+            del self.notes[uid][:len(batch)]
+            if not self.notes[uid]:
+                del self.notes[uid]
+
+    # ---- loop
+    def counts(self):
+        return dict(self.db.execute(
+            "SELECT state, COUNT(*) FROM jobs WHERE state IN ('PENDING','ADMITTED','RUNNING')"
+            " GROUP BY state").fetchall())
+
+    def next_wait(self):
+        """Adaptive polling: short while jobs wait, longer while jobs run, long when idle."""
+        n = self.counts()
+        if (n.get("PENDING") or n.get("ADMITTED") or self.helpers or self.notes
+                or self.launching or self.recovering or self.launch_done or self.want
+                or self.showing or self.stopping):
+            return env_float("GPUQ_TICK_BUSY", 3)
+        if n.get("RUNNING"):
+            return env_float("GPUQ_TICK_RUN", 10)
+        return env_float("GPUQ_TICK_IDLE", 30)
+
+    def prune(self):
+        """Keep the state small: drop finished jobs older than keep_days (but
+        keep the last 10 successful runs of each user's command, for learning),
+        keep at most max_rows rows per user (the oldest finished ones go
+        first), drop private job files (command, environment) of jobs that
+        ended more than spec_days ago, and keep the last max_events events of
+        each user (R6-3; a user's events never push out another's). A
+        finished job that a queued job waits for (--after) is kept."""
+        now = time.time()
+        days = float(store.get_config(self.db, "keep_days", "30"))
+        spec_days = float(store.get_config(self.db, "spec_days", "7"))
+        old = [r[0] for r in self.db.execute(
+            "SELECT id FROM jobs WHERE state IN ('DONE','FAILED','CANCELLED') AND end_ts < ? "
+            "AND spec_b > 0", (now - min(days, spec_days) * 86400,))]
+        for jid in old:
+            store.drop_spec(jid)
+            self.db.execute("UPDATE jobs SET spec_b=0 WHERE id=?", (jid,))
+        needed = dep_ids(self.db)
+        gone = [r[0] for r in self.db.execute(
+            "SELECT id FROM jobs WHERE state IN ('DONE','FAILED','CANCELLED') AND end_ts < ? "
+            "AND id NOT IN (SELECT id FROM (SELECT id, ROW_NUMBER() OVER (PARTITION BY uid, "
+            "key ORDER BY id DESC) AS n FROM jobs WHERE state='DONE') WHERE n <= 10)",
+            (now - days * 86400,)) if r[0] not in needed]
+        delete_rows(self.db, gone)
+        top = int(store.get_config(self.db, "max_rows", str(MAX_ROWS)))
+        for uid, n in self.db.execute("SELECT uid, COUNT(*) FROM jobs GROUP BY uid "
+                                      "HAVING COUNT(*) > ?", (top,)).fetchall():
+            trim_rows(self.db, uid, n - top)
+        self.db.execute("DELETE FROM barriers WHERE start < ?",
+                        (now - env_float("GPUQ_BARRIER_COOLDOWN", 86400),))
+        for (uid,) in self.db.execute("SELECT DISTINCT uid FROM events WHERE uid IS NOT NULL"
+                                      ).fetchall():
+            store.trim_events(self.db, uid)
+        self.db.execute("DELETE FROM events WHERE uid IS NULL AND n < (SELECT MAX(n) FROM "
+                        "events) - 100000")  # rows from before R6-3 with no owner
+
+    def serve(self, tick_s=None, extra_fds=()):
+        """Main loop. Between ticks it sleeps in poll() on: a wake-up pipe
+        (SIGTERM, the socket server), the private wake FIFO (gq commands write to
+        it), one pidfd per running job and one per helper, so a job exit, a
+        helper's answer or a new job wakes it at once. poll() has no limit on
+        the fd number (select() fails above 1023)."""
+        raise_nofile()
+        rfd, wfd = self.wake_r, self.wake_w
+        signal.set_wakeup_fd(wfd)
+        stop = []
+        signal.signal(signal.SIGTERM, lambda *a: stop.append(1))
+        waits = [rfd] + list(extra_fds)
+        if not self.system:
+            fifo = os.path.join(store.home(), "wake.fifo")
+            if not os.path.exists(fifo):
+                os.mkfifo(fifo, 0o600)
+            waits.append(os.open(fifo, os.O_RDWR | os.O_NONBLOCK | os.O_NOFOLLOW))
+        last_prune = 0.0
+        while not stop:
+            t0 = time.monotonic()
+            try:
+                self.tick()
+                if time.time() - last_prune > 3600:
+                    self.prune()
+                    last_prune = time.time()
+            except Exception as e:  # keep the daemon alive; jobs are independent
+                print(f"[gpuq] tick error: {e!r}", file=sys.stderr, flush=True)
+            self.last_tick_s = time.monotonic() - t0
+            try:
+                for j in self.mine("state='RUNNING'"):
+                    if j["pid"] and j["pid"] not in self.pidfds:
+                        self.watch(j)
+                wait = tick_s or self.next_wait()
+            except Exception as e:  # noqa: BLE001
+                print(f"[gpuq] loop error: {e!r}", file=sys.stderr, flush=True)
+                wait = 1.0
+            try:
+                poll = select.poll()
+                for fd in set(waits) | set(self.pidfds.values()) | \
+                        {h["fd"] for h in self.helpers.values() if h["fd"] is not None} | \
+                        {L["fd"] for L in self.launching.values() if L["fd"] is not None} | \
+                        ({self.showing["fd"]} if self.showing and self.showing["fd"] is not None
+                         else set()):
+                    poll.register(fd, select.POLLIN)
+                poll.poll(wait * 1000)
+            except (InterruptedError, ValueError, OSError):
+                time.sleep(min(wait, 1))
+            for fd in waits:
+                try:
+                    while os.read(fd, 4096):
+                        pass
+                except (BlockingIOError, OSError):
+                    pass

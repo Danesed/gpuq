@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gpuq"
+version = "0.1.0"
+description = "A small GPU job queue for one multi-GPU Linux server"
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.9"
+dependencies = []
+
+[project.optional-dependencies]
+nvml = ["nvidia-ml-py"]     # cheaper GPU reads than nvidia-smi
+plot = ["matplotlib"]       # gq gantt --png / --pdf
+yaml = ["pyyaml"]           # YAML plan files (TOML: Python 3.11+, or tomli)
+toml = ["tomli; python_version < \"3.11\""]
+test = ["pytest"]
+
+[project.scripts]
+gq = "gpuq.cli:main"
+gpuq = "gpuq.cli:main"
+
+[tool.setuptools]
+packages = ["gpuq"]
+
+[tool.setuptools.package-data]
+gpuq = ["web/index.html", "web/app.js", "web/app.css"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

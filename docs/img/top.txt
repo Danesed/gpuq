@@ -1,0 +1,40 @@
+ gpuq top · alice · private mode · 18:38:38 · allowed GPUs 0,1,2,3 · cores free 102/142
+ GPU0   [##################====........] avail  23.6G of 93.6G  util  64%  jobs #6 #7
+ GPU1   [###############====...........] avail  33.6G of 93.6G  util  91%  jobs #8
+ GPU2   [#########==...................] avail  57.6G of 93.6G  util  12%  jobs #9 #10
+ GPU3   [!!!!!!!.......................] avail  73.1G of 93.6G  util   0%  jobs - foreign 1p 20.5G
+
+     ID USER      STATE     PRIO MODE          MEM GPUS   CORES      NAME / NOTE
+ >    6 alice     RUNNING      0 shareable   40.0G 0      8 given    train --lr 1e-4 --epochs 50
+      7 bob       RUNNING      0 shareable   30.0G 0      16 given   finetune --model vit-l
+      8 alice     RUNNING      0 shareable   60.0G 1      8 given    train --lr 3e-5 --epochs 80
+      9 carol     RUNNING      0 shareable   18.0G 2      4 given    sweep lr=0.01
+     10 carol     RUNNING      0 shareable   18.0G 2      4 given    sweep lr=0.003
+     11 alice     PENDING      0 shareable   80.0G -      8          train --epochs 100  (wait: GPU memory)
+     12 alice     PENDING      0 shareable   12.0G -      4          eval --ckpt model.pt  (wait: after 11)
+     13 alice     PENDING      0 shareable    1.0G -      1          summary  (wait: after 12)
+     14 alice     PENDING      0 reserved    whole -      16         bench --batch 128 (timing)  (wait: GPU free)
+     17 alice     PENDING      0 shareable    2.0G -      4          report  (trigger: file)
+     15 alice     PENDING     -1 shareable   85.0G -      8          train --lr 1e-5  (wait: GPU memory)
+     16 alice     HELD         0 shareable    8.0G -      4          export
+      1 alice     DONE         0 shareable    5.0G 1      8 given    prep-data --split train
+      2 bob       DONE         0 shareable   42.0G 0      8 given    train --lr 3e-4
+      3 alice     FAILED       0 shareable   87.0G 2      8 given    train --lr 1e-3  (exit 1 (OOM after retry))
+      4 alice     DONE         0 shareable   13.0G 0      8 given    eval --ckpt best.pt
+      5 carol     DONE         0 shareable   70.0G 3      8 given    bench --batch 64
+
+              15:38         17:06         18:33         20:01         21:29         22:56         00:24         01:52            
+ GPU 0        █                ▓#6 train --lr 1e-4 --epochs                         ▒#15 train --lr 1e-5▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒
+                                    ▓#7 finetune --model vit-l▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓                   ▒                         
+ GPU 1        █   ▓#8 train --lr 3e-5 --epochs 80▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▚#14 benc                                            
+ GPU 2        █                       ▓#9 sweep lr=0.01▓▓▓ ▒#11 train --epochs 100▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒                                
+                                       ▓#10 sweep lr=0.003▓                                                                      
+ GPU 3 f20G   █#5                         ┃                                                      ▒#12 e                          
+ WAIT         T #17 report  (trigger: file)                                                                                      
+              H #16 export  (held)        ┃                                                                                      
+
+
+
+
+
+↑↓ select  h hold/release  c cancel  r retry  +/- prio  [ ] move  p pin GPUs  m mode  g GPU set  l log  / search  u mine  q quit

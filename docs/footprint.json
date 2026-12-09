@@ -1,0 +1,23 @@
+{
+ "python": "3.12.3",
+ "seconds_per_phase": 60,
+ "idle": {
+  "cpu_pct": 0.033,
+  "cpu_pct_with_children": 0.033,
+  "rss_mb": 21.8,
+  "rss_peak_mb": 21.8
+ },
+ "running": 8,
+ "queued": 50,
+ "load": {
+  "cpu_pct": 0.333,
+  "cpu_pct_with_children": 2.165,
+  "rss_mb": 22.9,
+  "rss_peak_mb": 22.9
+ },
+ "tick_ms": {
+  "median": 56.8,
+  "max": 62.8
+ },
+ "targets_met": true
+}

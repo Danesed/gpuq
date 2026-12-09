@@ -1,0 +1,4 @@
+# one job per line:   gq plan examples/sweep.txt   (add --chain to run them one after another)
+python train.py --lr 1e-3
+python train.py --lr 3e-4
+python train.py --lr 1e-4

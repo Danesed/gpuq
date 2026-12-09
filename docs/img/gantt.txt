@@ -1,0 +1,31 @@
+gpuq gantt   now 2026-12-09 18:38   12-09 09:08 -> 12-10 07:02
+legend: █ done (red=failed)  ▓ running  ▒ queued (forecast)  ░ estimated duration  ▚ reserved GPU  ┃ now   WAIT lane: H=held T=trigger B=blocked
+             Wed 09:08     Wed 12:20     Wed 15:31     Wed 18:43     Wed 21:55     Thu 01:06     Thu 04:18    
+GPU 0            █#2 train --lr 3e-4█#4          ▓#6 train --l           ▒#15 train --lr 1e-5▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒ 
+                                                    ▓#7 finetune --model          ▒                           
+GPU 1        █#1                           ▓#8 train --lr 3e-5 --epoc▚#14                                     
+GPU 2            █#3                                ▓#9 sweep ▒#11 train --epoc                               
+                                                     ▓#10 swee                                                
+GPU 3 f20G                              █#5           ┃                        ▒#1                            
+WAIT         T #17 report  (trigger: file)            ┃                                                       
+             H #16 export  (held)                     ┃                                                       
+
+ID  USER   NAME                         PRIO  STATE    MODE       GPUS  MEM               CORES                                                   START         END           AFTER  NOTE                    
+1   alice  prep-data --split train      0     done     shareable  1     5.0G              50,52,54,56,58,60,62,64                                 12-09 09:08   12-09 10:02   -                              
+2   bob    train --lr 3e-4              0     done     shareable  0     42.0G             50,52,54,56,58,60,62,64                                 12-09 10:08   12-09 14:26   -                              
+3   alice  train --lr 1e-3              0     failed   shareable  2     87.0G             50,52,54,56,58,60,62,64                                 12-09 10:14   12-09 10:44   -      exit 1 (OOM after retry)
+4   alice  eval --ckpt best.pt          0     done     shareable  0     13.0G             50,52,54,56,58,60,62,64                                 12-09 14:32   12-09 15:14   -                              
+5   carol  bench --batch 64             0     done     shareable  3     70.0G             50,52,54,56,58,60,62,64                                 12-09 15:20   12-09 16:02   -                              
+6   alice  train --lr 1e-4 --epochs 50  0     running  shareable  0     40.0G used 32.0G  50,52,54,56,58,60,62,64                                 12-09 17:26   12-09 20:26*  -                              
+7   bob    finetune --model vit-l       0     running  shareable  0     30.0G used 24.0G  66,68,70,72,74,76,78,80,82,84,86,88,90,92,94,96         12-09 18:02   12-09 23:02*  -                              
+8   alice  train --lr 3e-5 --epochs 80  0     running  shareable  1     60.0G used 48.0G  98,100,102,104,106,108,110,112                          12-09 16:08   12-09 22:08*  -                              
+9   carol  sweep lr=0.01                0     running  shareable  2     18.0G used 14.4G  51,53,55,57                                             12-09 18:14   12-09 20:14*  -                              
+10  carol  sweep lr=0.003               0     running  shareable  2     18.0G used 14.4G  59,61,63,65                                             12-09 18:20   12-09 20:20*  -                              
+11  alice  train --epochs 100           0     queued   shareable  2     80.0G             51,53,55,57,59,61,63,65                                 12-09 20:20*  12-10 00:20*  -      wait: GPU memory        
+12  alice  eval --ckpt model.pt         0     queued   shareable  3     12.0G             51,53,55,57                                             12-10 00:20*  12-10 01:00*  11     wait: after 11          
+13  alice  summary                      0     queued   shareable  0     1.0G              50                                                      12-10 01:00*  12-10 01:05*  12     wait: after 12          
+14  alice  bench --batch 128 (timing)   0     queued   reserved   1     0M                50,52,54,56,58,60,62,64,98,100,102,104,106,108,110,112  12-09 22:08*  12-09 23:08*  -      wait: GPU free          
+15  alice  train --lr 1e-5              -1    queued   shareable  0     85.0G             66,68,70,72,74,76,78,80                                 12-09 23:02*  12-10 07:02*  -      wait: GPU memory        
+16  alice  export                       0     held     shareable  1x ?  8.0G              -                                                       -             -*            -      held                    
+17  alice  report                       0     trigger  shareable  1x ?  2.0G              -                                                       -             -*            -      trigger: file           
+* = forecast   ~ = estimated duration (no --est given)

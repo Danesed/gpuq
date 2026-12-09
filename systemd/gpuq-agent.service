@@ -1,0 +1,19 @@
+# gpuq private scheduler (private mode: one user, no root). Optional: gq run
+# and the gpuq prefix start it by themselves. This unit restarts it after a
+# crash or a reboot. Private mode is single-user; multi-user needs system mode
+# (sudo ./install.sh).
+# Install:  mkdir -p ~/.config/systemd/user && cp gpuq-agent.service ~/.config/systemd/user/
+#           systemctl --user daemon-reload && systemctl --user enable --now gpuq-agent
+#           loginctl enable-linger $USER     # keep it running after logout (if allowed)
+# Without systemd:  setsid nohup gq serve >> ~/.gpuq/agent.log 2>&1 < /dev/null &
+[Unit]
+Description=gpuq private scheduler for %u
+
+[Service]
+ExecStart=/usr/bin/env gq serve
+Restart=on-failure
+RestartSec=3
+KillMode=process
+
+[Install]
+WantedBy=default.target
