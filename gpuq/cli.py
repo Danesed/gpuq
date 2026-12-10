@@ -24,7 +24,7 @@ the 3 commands to remember:
   gq top                              live view in the terminal (or: gq ui)
   gq ls                               your queue; gq logs ID shows a log
 
-more: gq examples, gq init, gq doctor
+all commands: gq help    more: gq examples, gq init, gq doctor
 """
 
 
@@ -496,7 +496,7 @@ def parser():
     s = sub.add_parser("plan", help="queue all jobs of a plan file (.toml, .yaml, .txt)")
     s.add_argument("file")
     s.add_argument("--chain", action="store_true", help="each job runs after the one before")
-    s = sub.add_parser("ls", help="list jobs (active + last hour)")
+    s = sub.add_parser("ls", aliases=["list"], help="list jobs (active + last hour)")
     s.add_argument("-a", "--all", action="store_true", help="all jobs")
     s.add_argument("-m", "--mine", action="store_true", help="only my jobs")
     for name in ("show", "logs"):
@@ -592,7 +592,33 @@ def parser():
                                                   if os.environ.get("GPUQ_TICK") else None),
                    help="fixed tick in seconds (default: adaptive)")
     upgrade.add_parsers(sub)
+    sub.add_parser("help", help="all commands (gq help COMMAND: its options)"
+                   ).add_argument("topic", nargs="?")
     return p
+
+
+def help_text():
+    """All commands with one line each: the answer to gq help and gpuq help."""
+    choices = parser()._subparsers._group_actions[0]._choices_actions
+    width = max(len(c.dest) for c in choices) + 2
+    lines = ["gpuq: put it in front of your usual command (the job behaves like it)",
+             "  gpuq [options] CMD ...      e.g. gpuq --mem 20G python train.py",
+             "  gpuq --help                 the options of the prefix (--mem, --gpus, --est, ...)",
+             "", "gq: manage the queue",
+             *(f"  gq {c.dest:<{width}}{c.help}" for c in choices),
+             "", "gq help COMMAND shows the options of one command; gq examples shows recipes."]
+    return "\n".join(lines)
+
+
+def cmd_help(a):
+    if a.topic:
+        choices = parser()._subparsers._group_actions[0].choices
+        if a.topic in ("gpuq", "prefix"):
+            return prefix_parser().print_help()
+        if a.topic not in choices:
+            raise UserError(f"no command {a.topic!r}. All commands: gq help")
+        return choices[a.topic].print_help()
+    print(help_text())
 
 
 def is_prefix(argv, prog="gq"):
@@ -604,7 +630,14 @@ def is_prefix(argv, prog="gq"):
     if not argv or argv[0] in ("-h", "--help"):
         return False
     choices = parser()._subparsers._group_actions[0].choices
-    return argv[0] not in choices
+    if argv[0] in choices:
+        return False
+    if not argv[0].startswith("-") and "/" not in argv[0] and not shutil.which(argv[0]):
+        # A typo or a missing gq command must not become a queued job (gq list, gq help
+        # were queued and failed with exit 127).
+        raise UserError(f"{argv[0]!r} is no gq command and no program on your PATH. "
+                        "All commands: gq help")
+    return True
 
 
 def main(argv=None, name=None):
@@ -612,6 +645,9 @@ def main(argv=None, name=None):
     name = name or os.path.basename(sys.argv[0] or "")
     prog = "gq"
     try:
+        if argv in (["help"], []):
+            print(help_text())
+            return 0
         if is_prefix(argv, "gpuq" if name == "gpuq" else "gq"):
             prog = "gpuq"
             from . import proxy
@@ -623,6 +659,8 @@ def main(argv=None, name=None):
         a = parser().parse_args(argv)
         if a.command == "submit":
             a.command = "run"
+        if a.command == "list":
+            a.command = "ls"
         return globals()["cmd_" + a.command](a)
     except (UserError, store.StateError) as e:
         raise SystemExit(f"{prog}: {e}")

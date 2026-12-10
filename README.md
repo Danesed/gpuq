@@ -675,7 +675,8 @@ measured here (it needs root).
 | `gpuq [options] CMD…` | Queue a command and behave like it (output, exit code, signals). |
 | `gq run [options] CMD…` | Queue a command (`gq submit` is the same). Prints the id. |
 | `gq plan FILE [--chain]` | Queue all jobs of a `.toml`, `.yaml` or `.txt` plan. |
-| `gq ls [-a] [-m]` | List jobs (all / only mine). |
+| `gq help [COMMAND]`, `gpuq help` | All commands with one line each; with COMMAND, its options. A first word that is no gq command and no program on your PATH is refused, not queued. |
+| `gq ls [-a] [-m]` (or `gq list`) | List jobs (all / only mine). |
 | `gq show ID`, `gq logs ID [-n N]` | Details and history; the log. |
 | `gq cancel`, `hold`, `release`, `retry` ID… | Act on your jobs. |
 | `gq set ID [--prio] [--gpu-ids] [--mode] [--est]`, `gq move ID --before/--after ID` | Change queued jobs. |

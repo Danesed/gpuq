@@ -76,7 +76,7 @@ def gone(pid, timeout=10):
 
 
 def test_prefix_dispatch():
-    assert cli.is_prefix(["python", "train.py"]) and cli.is_prefix(["--gpus", "2", "x"])
+    assert cli.is_prefix(["sh", "train.py"]) and cli.is_prefix(["--gpus", "2", "x"])
     assert not cli.is_prefix(["ls"]) and not cli.is_prefix(["run", "x"])
     assert not cli.is_prefix([]) and not cli.is_prefix(["-h"])
 
