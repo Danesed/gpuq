@@ -1,38 +1,40 @@
- gpuq top · danilo · private mode · 15:14:30 · allowed GPUs 0,1,2,3 · cores free 102/142
- GPU0   [##################====........] avail  23.6G of 93.6G  util  64%  jobs #6 #7
- GPU1   [###############====...........] avail  33.6G of 93.6G  util  91%  jobs #8
- GPU2   [#########==...................] avail  57.6G of 93.6G  util  12%  jobs #9 #10
- GPU3   [!!!!!!!.......................] avail  73.1G of 93.6G  util   0%  jobs - foreign 1p 20.5G
+ gpuq top   danilo · 16:56:04   ● 5 running   ◌ 6 queued   ‖ 1 held
 
-     ID USER      STATE     PRIO MODE          MEM GPUS   CORES      NAME / NOTE
- >    6 danilo    RUNNING      0 shareable   40.0G 0      8 given    train --lr 1e-4 --epochs 50
-      7 bob       RUNNING      0 shareable   30.0G 0      16 given   finetune --model vit-l
-      8 danilo    RUNNING      0 shareable   60.0G 1      8 given    train --lr 3e-5 --epochs 80
-      9 carol     RUNNING      0 shareable   18.0G 2      4 given    sweep lr=0.01
-     10 carol     RUNNING      0 shareable   18.0G 2      4 given    sweep lr=0.003
-     11 danilo    PENDING      0 shareable   80.0G -      8          train --epochs 100  (wait: GPU memory)
-     12 danilo    PENDING      0 shareable   12.0G -      4          eval --ckpt model.pt  (wait: after 11)
-     13 danilo    PENDING      0 shareable    1.0G -      1          summary  (wait: after 12)
-     14 danilo    PENDING      0 reserved    whole -      16         bench --batch 128 (timing)  (wait: GPU free)
-     17 danilo    PENDING      0 shareable    2.0G -      4          report  (trigger: file)
-     15 danilo    PENDING     -1 shareable   85.0G -      8          train --lr 1e-5  (wait: GPU memory)
-     16 danilo    HELD         0 shareable    8.0G -      4          export
-      1 danilo    DONE         0 shareable    5.0G 1      8 given    prep-data --split train
-      2 bob       DONE         0 shareable   42.0G 0      8 given    train --lr 3e-4
-      3 danilo    FAILED       0 shareable   87.0G 2      8 given    train --lr 1e-3  (exit 1 (OOM after retry))
-      4 danilo    DONE         0 shareable   13.0G 0      8 given    eval --ckpt best.pt
+GPU 0  ██████████▒▒····   24G free of 94G   64%  #6 #7
+GPU 1  ████████▒▒······   34G free of 94G   91%  #8
+GPU 2  █████▒··········   58G free of 94G   12%  #9 #10
+GPU 3  ▓▓▓▓············   73G free of 94G    0%  foreign: pid 2415109 danilo 20.5G
+CPU    40 of 142 cores given to jobs      █ jobs  ▓ foreign (not gpuq)  ▒ kept for running jobs
 
- gpuq gantt  Thu 10 Dec 15:14  ·  12:14 → Fri 00:14                                                   ● 5 running   ◌ 5 queued   ‖ 2 waitin
- ● bob  ● carol  ● danilo   ██ running  ▓▓ forecast rest  ▓▒░ end unknown  ╌╌ queued  ── finished  ✕ failed  ▣ reserved  ▁▄█ GPU memory
- Thu 10 Dec              13:00     14:00      now 15:14           17:00     18:00     19:00     20:00      21:00     22:00     23:00
-                  ───────┬─────────┬────────────▼─────────────────┬─────────┬─────────┬─────────┬──────────┬─────────┬─────────┬───────────
- 
- GPU 0                              █#6 train --lr 1e…pochs 50 · ends 17:02 · 1h12m · danilo ╌#15 train --… 1e-5 · at 19:38 · 8h00m · danil
-                                          █#7 finetune --model vit-l · ends 19:38 · 36m · bob                    ╌#13 summary · at 21:36
- 
- GPU 1                 █#8 train --lr 3e-5 --epochs 80 · ends 18:44 · 2h30m · danilo
-                                                ┃                                   ╌▣#14 bench --batc…(timing) · at 18:44 · 1h00m · danilo
- 
- GPU 2                                      █#9 sweep lr=0.01▓▓▓ ╌#11 train --epochs 100 · at 16:56 · 4h00m · danilo
-                                             █#10 sweep lr=0.003 · ends 16:56 · 18m · carol
-↑↓ select  h hold/release  c cancel  r retry  +/- prio  [ ] move  p pin GPUs  m mode  g GPU set  l log  / search  u mine  q quit
+  ID  STATE      NAME                         GPU    MEM         TIME   USER    INFO
+  6   ● running  train --lr 1e-4 --epochs 50  0      32.0/40.0G  1h12m  danilo  ends 18:44 (in 1h47m)
+▸ 7   ● running  finetune --model vit-l       0      24.0/30.0G  36m    bob     ends 21:20 (in 4h23m)
+  8   ● running  train --lr 3e-5 --epochs 80  1      48.0/60.0G  2h30m  danilo  ends 20:26 (in 3h29m)
+  9   ● running  sweep lr=0.01                2      14.4/18.0G  24m    carol   ends 18:32 (in 1h35m)
+  10  ● running  sweep lr=0.003               2      14.4/18.0G  18m    carol   ends 18:38 (in 1h41m)
+  11  ◌ queued   train --epochs 100           any    80.0G       -      danilo  starts ~18:38 · waits for GPU memory
+  12  ◌ queued   eval --ckpt model.pt         any    12.0G       -      danilo  starts ~22:38 · after #11
+  13  ◌ queued   summary                      any    1.0G        -      danilo  starts ~23:18 · after #12
+  14  ◌ queued   bench --batch 128 (timing)   alone  GPU         -      danilo  starts ~20:26 · waits for a free GPU
+  17  ◌ queued   report                       any    2.0G        -      danilo  waits for a file
+  ↓ 2 below
+  5 finished jobs hidden · 1 of yours failed today · f shows them
+
+Thu 10 Dec       15:00             now 16:56    18:00     19:00     20:00     21:00     22:00     23:00      Fri 11    01:00     02:00
+                 ┬───────────────────▼──────────┬─────────┬─────────┬─────────┬─────────┬─────────┬──────────┬─────────┬─────────┬─────────
+
+GPU 0                    █#6 train --lr 1e-4 --epochs 50 · ends 18:44 · 1h12m     ╌#15 train --lr 1e-5 · at 21:20 · 8h00m╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+                               █#7 finetune --model vit-l · ends 21:20 · 36m · bob                    ╌#13 summary · at 23:18 · 5m
+
+GPU 1            █#8 train --lr 3e-5 --epochs 80 · ends 20:26 · 2h30m▓▓▓
+                                     ┃                                  ╌▣#14 bench --batch 128 (timing) · at 20:26 · 1h00m
+
+GPU 2                            █#9 sweep lr=0.01▓▓▓ ╌#11 train --epochs 100 · at 18:38 · 4h00m
+                                  █#10 sweep lr=0.003 · ends 18:38 · 18m · carol
+
+GPU 3                                ┃                                                         ╌#12 eval --ckpt model.pt · at 22:38 · 40m
++21G foreign                         ┃
+
+WAIT 2           ◇ #17 report (trigger: file)   ‖ #16 export (held)
+
+↑↓ select   l log   h hold   c cancel   r retry   / search   f finished   ? all keys   q quit

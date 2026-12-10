@@ -30,7 +30,7 @@ ALLOW = {
     ("store.py", "load_spec", "json-of-bytes"): "a spec file written by gpuq",
     ("store.py", "load_prefs", "json-of-bytes"): "a prefs file written by gpuq; errors caught",
     ("store.py", "clip", "decode"): "cuts gpuq's own valid UTF-8 at a byte bound",
-    ("tui.py", "prompt", "decode"): "the user's own keyboard input in curses",
+    ("tui.py", "prompt", "decode"): "the user's own keyboard input",
     ("wrap.py", "main", "json-of-bytes"): "the daemon's own request on stdin",
     ("wrap.py", "main", "stdin-text"): "the same request",
 }

@@ -18,6 +18,20 @@ GLYPH = {"running": "●", "starting": "●", "queued": "◌", "held": "‖", "d
 ORDER = {"running": 0, "starting": 0, "queued": 1, "held": 2}
 ORANGE = (255, 159, 10)
 BAR = 16  # cells of a GPU memory bar
+ACCENT, SELBG = (94, 158, 255), (38, 52, 84)
+YELLOW = (255, 214, 10)
+INFO_COLOR = ("running", "starting", "queued", "held")
+
+
+def load_rgb(util):
+    """GPU load: idle grey, working green, full yellow."""
+    return GREY if util < 10 else YELLOW if util >= 90 else STATE_RGB["running"]
+
+
+def free_rgb(avail, total):
+    """Free memory: plenty green, little orange, almost none red."""
+    f = avail / max(1, total)
+    return RED if f < 0.08 else ORANGE if f < 0.3 else STATE_RGB["running"]
 
 
 def width():
@@ -106,8 +120,9 @@ def run_time(r, now):
     return dur(t) if t >= 60 else f"{int(max(0, t))}s"
 
 
-def job_table(g, rows, bars, now, me, mode):
-    """One line per job. USER is left out when every job is yours."""
+def job_table(g, rows, bars, now, me, mode, sel=None):
+    """One line per job. USER is left out when every job is yours.
+    sel (gq top): a job id; its row is marked, and every row gets a gutter."""
     bar = {}
     for b in bars:
         bar.setdefault(b["id"], b)
@@ -122,25 +137,34 @@ def job_table(g, rows, bars, now, me, mode):
                     + [when_text(r, bar.get(r["id"]), now)])
     n = len(heads)
     wid = [max([len(heads[i])] + [len(d[i]) for d in data]) for i in range(n)]
+    gut = 0 if sel is None else 2
     fixed = sum(wid[i] + 2 for i in range(n) if i not in (2, n - 1))
-    rest = g.w - fixed - 2
+    rest = g.w - fixed - 2 - gut
     wid[2] = max(8, min(wid[2], 40, rest - 2 - min(wid[n - 1], 22)))
     wid[n - 1] = max(4, min(wid[n - 1], rest - 2 - wid[2]))
-    ln, x = g.line(), 0
+    ln, x = g.line(), gut
     for i in range(n):
         x = g.text(ln, x, heads[i].ljust(wid[i]) + "  ", S(fg=GREY if mode else None, bold=True))
+    colors = gantt.user_colors([r["user"] for r in rows], me)
     for r, d in zip(rows, data):
         st = state_of(r)
         faint = bool(mode) and st in ("done", "cancelled")
-        ln, x = g.line(), 0
+        ln, x = g.line(), gut
+        on = sel is not None and r["id"] == sel
+        bg = SELBG if on and mode else None
+        if on:
+            g.text(ln, 0, "▸ " + " " * (g.w - 2), S(fg=ACCENT if mode else None, bg=bg, bold=True))
         for i in range(n):
-            style = S(dim=faint)
+            style = S(dim=faint, bg=bg)
             if i == 1 and mode:
-                style = S(fg=STATE_RGB.get(st, GREY), bold=st in LIVE, dim=faint)
+                style = S(fg=STATE_RGB.get(st, GREY), bold=st in LIVE, dim=faint, bg=bg)
             elif i == 2 and not faint and r["user"] == me:
-                style = S(bold=True)
+                style = S(bold=True, bg=bg)
+            elif heads[i] == "USER" and mode and not faint:
+                style = S(fg=colors.get(r["user"], GREY), bg=bg)
             elif i == n - 1 and mode:
-                style = S(fg=RED if st == "failed" else GREY)
+                style = S(fg=RED if st == "failed" else STATE_RGB[st] if st in INFO_COLOR else GREY,
+                          bg=bg)
             v = mid_cut(d[i], wid[i]) if i == 2 else d[i][:wid[i]]
             x = g.text(ln, x, v.ljust(wid[i]) + "  ", style)
 
@@ -172,8 +196,11 @@ def gpu_lines(g, snap, mode):
         x = g.text(ln, 0, f"GPU {c['index']}  ", S(bold=True) if c["allowed"] else dim)
         for ch, st in cells:
             x = g.text(ln, x, ch, st if c["allowed"] else dim)
-        x = g.text(ln, x, f"  {gb(c['avail']):>4} free of {gb(c['total'])}  ", PLAIN if c["allowed"] else dim)
-        x = g.text(ln, x, f"{c['util']:>3}%  ", dim)
+        live = bool(mode) and c["allowed"]
+        x = g.text(ln, x, f"  {gb(c['avail']):>4} free",
+                   S(fg=free_rgb(c["avail"], c["total"]), bold=True) if live else dim)
+        x = g.text(ln, x, f" of {gb(c['total'])}  ", dim)
+        x = g.text(ln, x, f"{c['util']:>3}%  ", S(fg=load_rgb(c["util"])) if live else dim)
         if not c["allowed"]:
             x = g.text(ln, x, "not used by gpuq  ", dim)
         jobs = " ".join(("▣" if j in c["reserved_by"] else "") + f"#{j}" for j in c["jobs"])

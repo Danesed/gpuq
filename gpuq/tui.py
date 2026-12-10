@@ -1,189 +1,278 @@
-"""`gq top`: an htop-like live view (curses, standard library).
+"""`gq top`: a live view with keys (standard library, no curses).
 
-Keys: arrows select a job; h hold/release; c cancel (asks y/n); r retry;
-+/- priority; [ ] move up/down; p pin GPUs; m switch mode; g shared GPU set;
-l log tail; / search; u my jobs only; q quit.
-Without a terminal (or with --once) it prints one frame as plain text.
+One screen, top to bottom: the GPUs, the jobs (the same table as `gq`), the
+timeline, the keys. Colours are those of `gq` and `gq gantt`.
+Keys: arrows or j/k select a job; l log; h hold/release; c cancel (asks y/n);
+r retry; +/- priority; [ ] move up/down; p pin GPUs; m switch mode; g shared
+GPU set; / search; u my jobs only; f finished jobs on/off; t timeline on/off;
+? all keys; q quit. Finished jobs are hidden until f (or a search) asks for them.
+Without a terminal (or with --once) it prints one frame.
 """
+import os
+import re
+import select
+import shutil
 import sys
 import time
 
-from . import api, gantt
+from . import api, gantt, view
+from .gantt import GREY, PLAIN, Grid, S
 from .ops import UserError
-from .store import clean, fmt_mem
+from .store import clean
 
-ORDER = {"RUNNING": 0, "STARTING": 0, "ADMITTED": 0, "PENDING": 1, "HELD": 2,
-         "DONE": 3, "FAILED": 3, "CANCELLED": 3}
-KEYS = ("↑↓ select  h hold/release  c cancel  r retry  +/- prio  [ ] move  p pin GPUs  "
-        "m mode  g GPU set  l log  / search  u mine  q quit")
-
-
-def meter(c, w):
-    """Memory bar: # our jobs, = reserved, ! foreign, . free."""
-    tot = max(1, c["total"])
-    parts = [("#", c["ours_used"]), ("=", c["reserved"]), ("!", c["foreign_used"])]
-    s = "".join(ch * int(round(w * v / tot)) for ch, v in parts)[:w]
-    return s + "." * (w - len(s))
+KEYS = (("↑↓", "select"), ("l", "log"), ("h", "hold"), ("c", "cancel"), ("r", "retry"),
+        ("/", "search"), ("f", "finished"), ("?", "all keys"), ("q", "quit"))
+HELP = (("↑ ↓  j k", "select a job"), ("l", "the end of its log"),
+        ("h", "hold a queued job, or release a held one"), ("c", "cancel (asks first)"),
+        ("r", "queue it again"), ("+  -", "raise or lower its priority"),
+        ("[  ]", "move it up or down in the queue"), ("p", "pin it to GPUs"),
+        ("m", "switch shareable / reserved (GPU alone)"), ("g", "change the shared GPU set"),
+        ("/", "search by id, name or user (empty: all)"), ("u", "only my jobs"),
+        ("f", "show or hide finished jobs"),
+        ("t", "timeline on or off"), ("q  Esc", "quit"))
 
 
-def frame(snap, sel=0, width=120, height=40, query="", mine_only=False, msg=""):
-    """Return (lines, job ids in list order). A line is (text, style)."""
-    me = snap["me"]
-    lines = [(f" gpuq top · {me['user']} · {me['mode']} mode · "
-              f"{time.strftime('%H:%M:%S', time.localtime(snap['now']))} · "
-              f"allowed GPUs {snap['config']['gpus']} · cores free "
-              f"{snap['cores']['free']}/{snap['cores']['pool']}", "title")]
-    for c in snap["gpus"]:
-        jobs = " ".join(f"#{j}" for j in c["jobs"]) or "-"
-        fr = f" foreign {len(c['foreign'])}p {fmt_mem(c['foreign_used'])}" if c["foreign"] else ""
-        lines.append((f" GPU{c['index']} {'  ' if c['allowed'] else 'x '}[{meter(c, 30)}] "
-                      f"avail {fmt_mem(c['avail']):>6} of {fmt_mem(c['total'])}  util "
-                      f"{c['util']:>3}%  jobs {jobs}{fr}", "gpu" if c["allowed"] else "dim"))
-    lines.append(("", None))
-    jobs = [j for j in snap["jobs"]
-            if (not mine_only or j["uid"] == me["uid"])
-            and (not query or query.lower() in f"{j['id']} {j['name']} {j['user']}".lower())]
-    jobs.sort(key=lambda j: (ORDER[j["state"]], -j["prio"], j["seq"], -j["id"]))
-    lines.append((f"   {'ID':>4} {'USER':<9} {'STATE':<9} {'PRIO':>4} {'MODE':<9} "
-                  f"{'MEM':>7} {'GPUS':<6} {'CORES':<10} NAME / NOTE", "head"))
-    gantt_h = max(6, min(14, len(snap["gpus"]) * 2 + 4))
-    room = max(3, height - len(lines) - gantt_h - 3)
-    top = max(0, min(sel - room + 1, len(jobs) - room))
-    for k, j in enumerate(jobs[top:top + room], top):
-        mem = ("learn" if j["learning"] else "whole" if j["mode"] == "reserved"
-               and not j["mem_mb"] else fmt_mem(j["mem_mb"]))
-        cores = f"{len(j['cpus'].split(','))} given" if j["cpus"] else str(j["cores"])
-        mark = ">" if k == sel else " "
-        style = "sel" if k == sel else ("mine" if j["uid"] == me["uid"] else None)
-        lines.append((f" {mark} {j['id']:>4} {j['user'][:9]:<9} {j['state']:<9} {j['prio']:>4} "
-                      f"{j['mode']:<9} {mem:>7} {(j['gpus'] or '-')[:6]:<6} "
-                      f"{cores:<10} {j['name']}"
-                      + (f"  ({j['reason']})" if j["reason"] else ""), style))
-    lines.append(("", None))
-    foreign = {c["index"]: [(f["pid"], f["mem"]) for f in c["foreign"]] for c in snap["gpus"]}
-    lanes = [c["index"] for c in snap["gpus"] if c["allowed"]]
-    g = gantt.render_text(snap["bars"], foreign, lanes, snap["now"],
-                          snap["now"] - 3 * 3600, snap["now"] + 9 * 3600,
-                          color=False, width=width - 1, table=False)
-    lines += [(" " + ln, "gantt") for ln in g.splitlines()]
-    lines = lines[:height - 1]
-    lines += [("", None)] * (height - 1 - len(lines))
-    lines.append((msg or KEYS, "foot"))
-    return [(clean(t)[:width - 1], s) for t, s in lines], [j["id"] for j in jobs]
+def chips(g, pairs, mode):
+    """A line of keys: the key bright, what it does grey."""
+    ln, x = g.line(), 0
+    for key, word in pairs:
+        if x + len(key) + len(word) + 3 > g.w:
+            break
+        x = g.text(ln, x, key, S(fg=view.ACCENT if mode else None, bold=True))
+        x = g.text(ln, x, " " + word + "   ", S(fg=GREY) if mode else PLAIN)
+
+
+def gantt_plain(line):
+    """The text of a rendered line, without colour codes and spaces."""
+    return re.sub("\x1b\\[[0-9;]*m", "", line).strip()
+
+
+def frame(snap, sel=0, width=120, height=40, query="", mine_only=False, msg="", color=False,
+          timeline=True, keys=False, finished=False):
+    """Return (lines, job ids in list order). Always `height` lines."""
+    mode = gantt.color_mode(color)
+    me, now = snap["me"], snap["now"]
+    ended = [j for j in snap["jobs"] if view.state_of(j) not in view.ORDER]
+    jobs = view.sort_jobs([j for j in snap["jobs"]
+                           if (finished or query or view.state_of(j) in view.ORDER)
+                           and (not mine_only or j["uid"] == me["uid"])
+                           and (not query or query.lower()
+                                in f"{j['id']} {j['name']} {j['user']}".lower())])
+    ids = [j["id"] for j in jobs]
+    sel = max(0, min(sel, len(ids) - 1))
+
+    g = Grid(width - 1)
+    ln = g.line()
+    x = g.text(ln, 0, " gpuq top ", S(fg=gantt.INK, bg=view.ACCENT, bold=True) if mode
+               else PLAIN)
+    x = g.text(ln, x, f"  {clean(me['user'])} · {time.strftime('%H:%M:%S', time.localtime(now))}",
+               S(fg=GREY) if mode else PLAIN)
+    live = [j for j in snap["jobs"] if view.state_of(j) in view.ORDER]
+    for st in ("running", "queued", "held"):
+        n = sum(view.state_of(j) in ((st, "starting") if st == "running" else (st,)) for j in live)
+        if n or st != "held":
+            x = g.text(ln, x, "   " + f"{view.GLYPH[st]} {n} {st}",
+                       S(fg=gantt.STATE_RGB[st], bold=True) if mode else PLAIN)
+    flt = " · ".join(t for t in (f"search: {query}" if query else "",
+                                 "my jobs only" if mine_only else "") if t)
+    if flt:
+        g.text(ln, x, "   " + flt, S(fg=view.YELLOW, bold=True) if mode else PLAIN)
+    g.line()
+    view.gpu_lines(g, snap, mode)
+    g.line()
+    head = len(g.lines)
+
+    if keys:
+        g.text(g.line(), 0, "Keys", S(bold=True))
+        for key, word in HELP:
+            ln = g.line()
+            g.text(ln, 2, key, S(fg=view.ACCENT if mode else None, bold=True))
+            g.text(ln, 14, word)
+        body, chart = g.render(mode).split("\n"), []
+    else:
+        # The timeline shows what runs and what waits; finished jobs are in the table.
+        lanes = [c["index"] for c in snap["gpus"] if c["allowed"]]
+        chart = []
+        if timeline and height >= 24 and width >= 80 and lanes:
+            foreign = {c["index"]: [(f["pid"], f["mem"]) for f in c["foreign"]]
+                       for c in snap["gpus"]}
+            bars = [b for b in snap["bars"] if b["state"] not in ("done", "failed", "cancelled")]
+            chart = [""] + gantt.render_text(
+                bars, foreign, lanes, now, now - 2 * 3600, now + 10 * 3600,
+                color=color, width=width - 1, table=False, me=me["user"], head=False,
+            ).split("\n")
+            while chart and not gantt_plain(chart[-1]):
+                chart.pop()
+        need = min(len(jobs), 6) + 4                       # table head, a few rows, the "below" line
+        chart = chart[:max(0, height - head - need - 1)]
+        if len(chart) < 6:
+            chart = []
+        room = max(3, height - head - 5 - len(chart))     # table head, 2 hint lines, gap, keys
+        room = min(room, max(3, len(jobs)))
+        top = max(0, min(sel - room + 1, len(jobs) - room))
+        if jobs:
+            view.job_table(g, jobs[top:top + room], snap["bars"], now, me["user"], mode,
+                           sel=ids[sel])
+            rest = len(jobs) - top - room
+            if top or rest > 0:
+                view.hint(g, "  " + " · ".join(t for t in (f"↑ {top} above" if top else "",
+                                                           f"↓ {rest} below" if rest > 0 else "")
+                                               if t), mode)
+        else:
+            view.hint(g, "Nothing runs or waits." if not query else
+                      "No job matches. Clear the search with / and Enter.", mode)
+        if ended and not finished and not query:
+            bad = sum(view.state_of(j) == "failed" and j["uid"] == me["uid"]
+                      and (j.get("end_ts") or 0) > now - 86400 for j in ended)
+            ln = g.line()
+            x = g.text(ln, 2, f"{len(ended)} finished jobs hidden", S(fg=GREY) if mode else PLAIN)
+            if bad:
+                x = g.text(ln, x, f" · {bad} of yours failed today", S(fg=gantt.RED, bold=True)
+                           if mode else PLAIN)
+            g.text(ln, x, " · f shows them", S(fg=GREY) if mode else PLAIN)
+        body = g.render(mode).split("\n")
+    lines = (body + chart)[:height - 2]                  # one empty line above the keys
+    lines += [""] * (height - 1 - len(lines))
+    f = Grid(width - 1)
+    if msg:
+        f.text(f.line(), 0, " " + clean(msg) + " ", S(fg=gantt.INK, bg=view.YELLOW, bold=True)
+               if mode else PLAIN)
+    else:
+        chips(f, KEYS, mode)
+    return lines + [f.render(mode)], ids
 
 
 def main(once=False, width=None, height=None):
-    if once or not sys.stdout.isatty():
-        lines, _ = frame(api.call("snapshot"), width=width or 140, height=height or 40)
-        print("\n".join(t for t, _ in lines))
+    if once or not sys.stdout.isatty() or not sys.stdin.isatty():
+        lines, _ = frame(api.call("snapshot"), width=width or 140, height=height or 40,
+                         color=None if sys.stdout.isatty() else False)
+        print("\n".join(lines).rstrip("\n"))
         return
-    import curses
-    curses.wrapper(_loop)
+    import termios
+    import tty
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    out = sys.stdout
+    out.write("\x1b[?1049h\x1b[?25l")                     # alternate screen, no cursor
+    try:
+        tty.setcbreak(fd)
+        _loop(fd, out, old)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+        out.write("\x1b[?25h\x1b[?1049l")
+        out.flush()
 
 
-def _loop(scr):
-    import curses
-    curses.curs_set(0)
-    curses.use_default_colors()
-    pairs = {"title": (curses.COLOR_BLACK, curses.COLOR_CYAN), "gpu": (curses.COLOR_CYAN, -1),
-             "dim": (8 if curses.COLORS > 8 else curses.COLOR_WHITE, -1),
-             "head": (curses.COLOR_YELLOW, -1), "sel": (curses.COLOR_BLACK, curses.COLOR_WHITE),
-             "mine": (curses.COLOR_GREEN, -1), "gantt": (curses.COLOR_BLUE, -1),
-             "foot": (curses.COLOR_BLACK, curses.COLOR_YELLOW)}
-    attr = {}
-    for i, (k, (fg, bg)) in enumerate(pairs.items(), 1):
-        curses.init_pair(i, fg, bg)
-        attr[k] = curses.color_pair(i)
-    scr.timeout(1000)
+def ready(fd, seconds=None):
+    """Wait for a key (poll(), as in the rest of gpuq). seconds None: no limit."""
+    p = select.poll()
+    p.register(fd, select.POLLIN)
+    return bool(p.poll(None if seconds is None else int(seconds * 1000)))
+
+
+def draw(out, lines):
+    out.write("\x1b[H" + "\x1b[K\n".join(lines) + "\x1b[K\x1b[J")
+    out.flush()
+
+
+def _loop(fd, out, cooked):
+    import termios
+    import tty
     sel, query, mine_only, msg, snap, last = 0, "", False, "", None, 0.0
+    timeline, keys, finished = True, False, False
 
     def prompt(text):
-        h, w = scr.getmaxyx()
-        curses.echo()
-        curses.curs_set(1)
-        scr.timeout(-1)
-        scr.addstr(h - 1, 0, (text + " ").ljust(w - 1)[:w - 1], attr["foot"])
-        scr.move(h - 1, min(len(text) + 1, w - 2))
-        s = scr.getstr().decode(errors="replace").strip()
-        curses.noecho()
-        curses.curs_set(0)
-        scr.timeout(1000)
-        return s
+        """Ask on the last line; the terminal edits the line (cooked mode)."""
+        h = shutil.get_terminal_size((120, 40)).lines
+        out.write(f"\x1b[{h};1H\x1b[K\x1b[1m{text}\x1b[0m \x1b[?25h")
+        out.flush()
+        termios.tcsetattr(fd, termios.TCSADRAIN, cooked)
+        try:
+            return os.read(fd, 1024).decode(errors="replace").strip()
+        finally:
+            tty.setcbreak(fd)
+            out.write("\x1b[?25l")
 
     while True:
         if time.time() - last >= 2:
             try:
                 snap, last = api.call("snapshot"), time.time()
             except UserError as e:
-                msg = str(e)
-        h, w = scr.getmaxyx()
-        lines, ids = frame(snap, sel, w, h, query, mine_only, msg) if snap else ([], [])
-        scr.erase()
-        for y, (t, s) in enumerate(lines[:h]):
-            try:
-                scr.addstr(y, 0, t, attr.get(s, 0))
-            except curses.error:
-                pass
-        scr.refresh()
-        k = scr.getch()
-        if k == -1:
+                msg, last = str(e), time.time()
+        size = shutil.get_terminal_size((120, 40))
+        w, h = size.columns, size.lines
+        if snap:
+            lines, ids = frame(snap, sel, w, h, query, mine_only, msg, color=None,
+                               timeline=timeline, keys=keys, finished=finished)
+        else:
+            lines, ids = [msg or "waiting for gpuq ..."], []
+        draw(out, lines)
+        if not ready(fd, 1.0):
             continue
+        k = os.read(fd, 16)
         msg = ""
-        jid = ids[sel] if ids and sel < len(ids) else None
+        sel = max(0, min(sel, len(ids) - 1))
+        jid = ids[sel] if ids else None
         j = next((x for x in snap["jobs"] if x["id"] == jid), None) if snap else None
         try:
-            if k in (ord("q"), 27):
+            if keys:                                      # any key closes the key list
+                keys = False
+            elif k in (b"q", b"\x1b"):
                 return
-            elif k == curses.KEY_DOWN:
+            elif k in (b"\x1b[B", b"\x1bOB", b"j"):
                 sel = min(sel + 1, max(0, len(ids) - 1))
-            elif k == curses.KEY_UP:
+            elif k in (b"\x1b[A", b"\x1bOA", b"k"):
                 sel = max(0, sel - 1)
-            elif k == ord("/"):
-                query = prompt("search:")
-                sel = 0
-            elif k == ord("u"):
-                mine_only = not mine_only
-                sel = 0
-            elif k == ord("g"):
+            elif k == b"?":
+                keys = True
+            elif k == b"t":
+                timeline = not timeline
+            elif k == b"f":
+                finished, sel = not finished, 0
+            elif k == b"/":
+                query, sel = prompt("search (empty: all jobs):"), 0
+            elif k == b"u":
+                mine_only, sel = not mine_only, 0
+            elif k == b"g":
                 v = prompt(f"shared GPU set (now {snap['config']['gpus']}), e.g. 1,2,3 or all:")
                 if v:
                     api.call("set_config", gpus=v)
             elif j is None:
                 continue
-            elif k == ord("h"):
+            elif k == b"h":
                 api.call("hold", id=jid, on=j["state"] == "PENDING")
-            elif k == ord("c"):
-                if prompt(f"cancel #{jid} {j['name']}? [y/N]").lower() == "y":
+            elif k == b"c":
+                if prompt(f"cancel #{jid} {clean(j['name'])}? [y/N]").lower() == "y":
                     api.call("cancel", id=jid, grace=10)
-            elif k == ord("r"):
+            elif k == b"r":
                 msg = f"queued again as #{api.call('retry', id=jid)['id']}"
-            elif k in (ord("+"), ord("-")):
-                api.call("set_job", id=jid, prio=j["prio"] + (1 if k == ord("+") else -1))
-            elif k in (ord("["), ord("]")):
+            elif k in (b"+", b"-"):
+                api.call("set_job", id=jid, prio=j["prio"] + (1 if k == b"+" else -1))
+            elif k in (b"[", b"]"):
                 same = [x for x in snap["jobs"] if x["state"] in ("PENDING", "HELD")
                         and x["prio"] == j["prio"]]
                 same.sort(key=lambda x: x["seq"])
                 i = [x["id"] for x in same].index(jid)
-                if k == ord("[") and i > 0:
+                if k == b"[" and i > 0:
                     api.call("move", id=jid, before=same[i - 1]["id"])
-                elif k == ord("]") and i + 1 < len(same):
+                elif k == b"]" and i + 1 < len(same):
                     api.call("move", id=jid, after=same[i + 1]["id"])
-            elif k == ord("p"):
+            elif k == b"p":
                 v = prompt(f"pin #{jid} to GPUs (e.g. 2,3; 'any'):")
                 if v:
                     api.call("set_job", id=jid, gpu_ids=v)
-            elif k == ord("m"):
+            elif k == b"m":
                 api.call("set_job", id=jid, mode="reserved" if j["mode"] == "shareable"
                          else "shareable")
-            elif k == ord("l"):
+            elif k == b"l":
                 d = api.call("job_detail", id=jid)
-                scr.erase()
-                for y, ln in enumerate(api.log_tail(d, h - 2).splitlines()[-(h - 2):]):
-                    scr.addstr(y, 0, ln[:w - 1])
-                scr.addstr(h - 1, 0, f"log of #{jid} · any key to go back"[:w - 1], attr["foot"])
-                scr.timeout(-1)
-                scr.getch()
-                scr.timeout(1000)
+                tail = [clean(ln)[:w - 1] for ln in api.log_tail(d, h - 2).splitlines()[-(h - 2):]]
+                tail += [""] * (h - 1 - len(tail))
+                draw(out, tail + [f"\x1b[7m log of #{jid} · any key to go back \x1b[0m"])
+                ready(fd)
+                os.read(fd, 16)
             last = 0.0
         except (UserError, ValueError) as e:
             msg = str(e)

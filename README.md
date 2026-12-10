@@ -205,9 +205,9 @@ commands by task.
 AI agents and scripts: read [AGENTS.md](AGENTS.md) (the same text as `gq help agents`). The
 tables are for people; `gq ls --json`, `gq show ID --json` and `gq status --json` are for programs.
 
-**`gq top`** — a live terminal view. Arrow keys select a job. Keys: `h` hold/release,
-`c` cancel (asks first), `r` retry, `+`/`-` priority, `[` `]` move, `p` pin GPUs, `m` mode,
-`g` shared GPU set, `l` log, `/` search, `u` only my jobs, `q` quit. It works over ssh.
+**`gq top`** — a live terminal view: the GPUs, the jobs that run or wait, and the timeline.
+Arrow keys select a job. `l` log, `h` hold/release, `c` cancel, `r` retry, `/` search,
+`f` shows the finished jobs (hidden at first), `t` hides the timeline, `?` lists every key, `q` quits.
 
 ![gq top](docs/img/top.png)
 

@@ -230,16 +230,34 @@ def test_run_autostarts_the_agent(env, monkeypatch):
 def test_tui_frames(env):
     snap = api.call("snapshot")
     lines, ids = tui.frame(snap, width=100, height=30)
-    assert ids == [] and len(lines) == 30 and "gpuq top" in lines[0][0]
+    assert ids == [] and len(lines) == 30 and "gpuq top" in lines[0]
+    assert "Nothing runs or waits" in "\n".join(lines) and "q quit" in lines[-1]
     env.gq("caps", "--max-queued", "1000")  # 120 waiting jobs: above the default 100
     for i in range(120):
         env.submit("--mem", "1G", "--hold", "--name", f"job{i}" * 5, "--", "true")
-    lines, ids = tui.frame(api.call("snapshot"), sel=110, width=60, height=24)
+    snap = api.call("snapshot")
+    lines, ids = tui.frame(snap, sel=110, width=60, height=24)
     assert len(ids) == 120 and len(lines) == 24
-    assert any(t.startswith(" >") for t, _ in lines)          # selection stays visible
-    assert all(len(t) < 60 for t, _ in lines)
+    mark = [t for t in lines if t.startswith("▸ ")]
+    assert len(mark) == 1 and mark[0].split()[1] == str(ids[110])   # selection stays visible
+    assert all(len(t) < 60 for t in lines)
+    assert any("above" in t and "below" in t for t in lines)
+    assert "\x1b[" not in "\n".join(lines)                           # no colour unless asked
+    colored, _ = tui.frame(snap, sel=3, width=120, height=40, color=True)
+    assert "\x1b[" in colored[0] and len(colored) == 40
+    lines, _ = tui.frame(snap, width=100, height=30, keys=True)
+    assert any("pin it to GPUs" in t for t in lines)
+    lines, _ = tui.frame(snap, width=130, height=30, query="job7job7", mine_only=True)
+    assert "search: job7job7" in lines[0] and "my jobs only" in lines[0]
     out = env.gq("top", "--once", "--width", "100", "--height", "30")
-    assert "GPU0" in out
+    assert "GPU 0" in out and "gpuq top" in out
+    done = env.submit("--mem", "1G", "--hold", "--", "true")
+    env.gq("cancel", str(done))
+    snap = api.call("snapshot")
+    lines, ids = tui.frame(snap, width=100, height=30)                # finished: hidden, counted
+    assert done not in ids and any("1 finished jobs hidden" in t for t in lines)
+    lines, ids = tui.frame(snap, width=100, height=30, finished=True)
+    assert done in ids and not any("hidden" in t for t in lines)
 
 
 def test_nvml_reader_with_fake_module(monkeypatch):

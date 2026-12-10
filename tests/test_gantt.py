@@ -97,7 +97,7 @@ def test_terminal_render_empty_and_long(env):
     out = env.gq("gantt", "--color", "always", "--width", "70")
     assert "\x1b[" in out and "more queued" in out      # the table shows the next 8
     out = env.gq("gantt", "--color", "always", "--width", "70", "--all")
-    assert "job-148-wi" in out                           # the name is cut in the middle
+    assert "job-148-w" in out                            # the name is cut in the middle
     out = env.gq("gantt", "--color", "never", "--state", "queued", "--gpus", "2",
                  "--since", "1h", "--until", "48h", "--width", "200")
     assert "GPU 2" in out and "GPU 1" not in out

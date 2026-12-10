@@ -371,8 +371,9 @@ def ticks(t0, t1, cols, min_gap=9):
 
 def render_text(bars, foreign, gpu_list, now, since=None, until=None, color=None,
                 width=None, table=True, cards=None, cores=None, me=None, all_rows=False,
-                height=None):
+                height=None, head=True):
     """The timeline for a terminal. Default window: 6 h back, 18 h ahead.
+    head=False leaves out the title and the legend (gq top has its own).
     cards (the snapshot's GPU cards) add the memory strip and the GPU header;
     cores (the snapshot's core counts) add the CPU lane."""
     mode = color_mode(color)
@@ -391,33 +392,34 @@ def render_text(bars, foreign, gpu_list, now, since=None, until=None, color=None
     X0 = lab + 1
 
     # title and legend
-    nrun = sum(b["state"] in LIVE for b in bars)
-    nq = sum(b["state"] == "queued" for b in bars)
-    nwait = sum(b["start"] is None for b in bars)
-    ln = g.line()
-    x = g.text(ln, 0, "gpuq gantt", S(bold=True))
-    x = g.text(ln, x, f"  {time.strftime('%a %d %b %H:%M', time.localtime(now))}"
-                      f"  ·  {hm(t0, now)} → {hm(t1, now)}", S(fg=GREY if mode else None))
-    right = [(f"● {nrun} running", STATE_RGB["running"]), (f"◌ {nq} queued", STATE_RGB["queued"]),
-             (f"‖ {nwait} waiting", STATE_RGB["held"])]
-    rtext = "   ".join(t for t, _ in right)
-    x = max(x + 3, width - len(rtext))
-    for t, c in right:
-        x = g.text(ln, x, t, S(fg=c if mode else None, bold=True)) + 3
-    ln = g.line()
-    x = 0
-    for u in sorted(colors, key=lambda u: (u != me, u)):
-        x = g.text(ln, x, "● ", S(fg=ucol(u)))
-        x = g.text(ln, x, u + (" (you)" if u == me else "") + "  ", S(bold=u == me))
-    keys = [("██", "running"), ("▓▓", "forecast rest"), ("▓▒░", "end unknown"), ("╌╌", "queued"),
-            ("──", "finished"), ("✕", "failed"), ("▣", "reserved"), ("▁▄█", "GPU memory"),
-            ("·", "idle"), ("┃", "now")]
-    x += 1
-    for glyph, word in keys:
-        if x + len(glyph) + len(word) + 3 > width:
-            break
-        x = g.text(ln, x, glyph, S(fg=(NOWC if glyph == "┃" else PALETTE[0]) if mode else None))
-        x = g.text(ln, x, " " + word + "  ", S(fg=GREY if mode else None))
+    if head:
+        nrun = sum(b["state"] in LIVE for b in bars)
+        nq = sum(b["state"] == "queued" for b in bars)
+        nwait = sum(b["start"] is None for b in bars)
+        ln = g.line()
+        x = g.text(ln, 0, "gpuq gantt", S(bold=True))
+        x = g.text(ln, x, f"  {time.strftime('%a %d %b %H:%M', time.localtime(now))}"
+                          f"  ·  {hm(t0, now)} → {hm(t1, now)}", S(fg=GREY if mode else None))
+        right = [(f"● {nrun} running", STATE_RGB["running"]), (f"◌ {nq} queued", STATE_RGB["queued"]),
+                 (f"‖ {nwait} waiting", STATE_RGB["held"])]
+        rtext = "   ".join(t for t, _ in right)
+        x = max(x + 3, width - len(rtext))
+        for t, c in right:
+            x = g.text(ln, x, t, S(fg=c if mode else None, bold=True)) + 3
+        ln = g.line()
+        x = 0
+        for u in sorted(colors, key=lambda u: (u != me, u)):
+            x = g.text(ln, x, "● ", S(fg=ucol(u)))
+            x = g.text(ln, x, u + (" (you)" if u == me else "") + "  ", S(bold=u == me))
+        keys = [("██", "running"), ("▓▓", "forecast rest"), ("▓▒░", "end unknown"), ("╌╌", "queued"),
+                ("──", "finished"), ("✕", "failed"), ("▣", "reserved"), ("▁▄█", "GPU memory"),
+                ("·", "idle"), ("┃", "now")]
+        x += 1
+        for glyph, word in keys:
+            if x + len(glyph) + len(word) + 3 > width:
+                break
+            x = g.text(ln, x, glyph, S(fg=(NOWC if glyph == "┃" else PALETTE[0]) if mode else None))
+            x = g.text(ln, x, " " + word + "  ", S(fg=GREY if mode else None))
 
     # time axis: labels, then a ruler with the now mark
     ln, rule = g.line(), g.line()
