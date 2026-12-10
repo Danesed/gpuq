@@ -141,6 +141,9 @@ def test_term_plain_without_colour(env, monkeypatch):
     bars = [mkbar(1, "running", now - 3600, now + 3600)]
     assert "\x1b[" in term(bars, color=True)
     assert "\x1b[" not in term(bars, color=False)
+    out = term(bars, color=False)                                  # the labstatus look
+    assert out.startswith("━━━ gpuq gantt ━━━") and "\n━━━ jobs ━━━" in out
+    assert "GPU 0  util █████░░░░░  50%   mem ███░░░░░░░ 34/93G" in out
     monkeypatch.setattr(sys.stdout, "isatty", lambda: True, raising=False)
     monkeypatch.setenv("NO_COLOR", "1")
     assert gantt.color_mode(None) is None                       # NO_COLOR wins in auto mode

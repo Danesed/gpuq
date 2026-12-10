@@ -170,9 +170,12 @@ def info(b):
 
 # ---------------------------------------------------------------- terminal
 #
-# A grid of cells (char, style); one style change per run when printed. Colour
-# is truecolor (COLORTERM=truecolor or 24bit) or the xterm 256 palette; plain
-# text (no escape at all) for NO_COLOR, TERM=dumb, a pipe, or --color never.
+# A grid of cells (char, style); one style change per run when printed. The
+# look is that of a labstatus dashboard: the One Dark palette, whose six main
+# colours print as the plain 8 ANSI colours (the terminal's own theme), grey as
+# dim; other shades are truecolor (COLORTERM=truecolor or 24bit) or the xterm
+# 256 palette. Plain text (no escape at all) for NO_COLOR, TERM=dumb, a pipe,
+# or --color never. Sections open with a bar: ━━━ name ━━━  meta.
 # Each user has one colour (you: always the first, blue); the state is the
 # shape: running = solid up to now, then its forecast rest (darker) or, when
 # its end is unknown, a fade and "ends ?"; queued = dashed; finished = a thin
@@ -180,12 +183,15 @@ def info(b):
 
 WINDOWS = {"1h": (900, 2700), "6h": (5400, 16200), "24h": (21600, 64800),
            "3d": (86400, 172800)}  # seconds before and after now
-PALETTE = [(94, 158, 255), (255, 159, 10), (48, 209, 88), (191, 90, 242),
-           (255, 214, 10), (100, 210, 255), (255, 85, 130), (190, 150, 110)]
-RED, GREY, NOWC, INK = (255, 69, 58), (142, 142, 147), (255, 69, 58), (18, 18, 22)
-STATE_RGB = {"running": (48, 209, 88), "starting": (48, 209, 88), "queued": (100, 210, 255),
-             "held": (255, 214, 10), "trigger": (191, 90, 242), "blocked": GREY,
-             "done": GREY, "failed": RED, "cancelled": GREY}
+RED, GREEN, YELLOW = (224, 108, 117), (152, 195, 121), (229, 192, 123)
+BLUE, MAGENTA, CYAN = (97, 175, 239), (198, 120, 221), (86, 182, 194)
+ORANGE, FG, BG = (209, 154, 102), (205, 214, 223), (26, 29, 35)
+GREY = (127, 132, 142)  # printed as dim
+ANSI = {RED: 31, GREEN: 32, YELLOW: 33, BLUE: 34, MAGENTA: 35, CYAN: 36}
+PALETTE = [BLUE, MAGENTA, CYAN, YELLOW, GREEN, ORANGE, RED, (171, 178, 191)]
+NOWC, INK = RED, BG
+STATE_RGB = {"running": GREEN, "starting": GREEN, "queued": CYAN, "held": YELLOW,
+             "trigger": MAGENTA, "blocked": GREY, "done": GREY, "failed": RED, "cancelled": GREY}
 LIVE = ("running", "starting")
 SPARK = " ▁▂▃▄▅▆▇█"
 WAIT_GLYPH = {"held": "‖", "trigger": "◇"}
@@ -210,9 +216,11 @@ def _x256(rgb):
 def _sgr(st, mode):
     """Style (fg, bg, bold, dim) -> escape sequence."""
     fg, bg, bold, dim = st
-    codes = ["0"] + (["1"] if bold else []) + (["2"] if dim else [])
+    codes = ["0"] + (["1"] if bold else []) + (["2"] if dim or fg == GREY else [])
     for base, rgb in ((38, fg), (48, bg)):
-        if rgb:
+        if rgb in ANSI:
+            codes.append(str(ANSI[rgb] + base - 38))
+        elif rgb and not (base == 38 and rgb == GREY):
             codes.append(f"{base};2;{rgb[0]};{rgb[1]};{rgb[2]}" if mode == "true"
                          else f"{base};5;{_x256(rgb)}")
     return "\x1b[" + ";".join(codes) + "m"
@@ -285,12 +293,42 @@ def hm(t, now=None):
 
 
 def dur(s):
+    """A compact age: 3d5h, 4h12m, 4h, 7m, <1m."""
     s = int(max(0, s)) // 60
+    if s < 1:
+        return "<1m"
     if s < 60:
         return f"{s}m"
     if s < 1440:
-        return f"{s // 60}h{s % 60:02d}m"
-    return f"{s // 1440}d{s % 1440 // 60:02d}h"
+        return f"{s // 60}h" + (f"{s % 60}m" if s % 60 else "")
+    return f"{s // 1440}d" + (f"{s % 1440 // 60}h" if s % 1440 // 60 else "")
+
+
+def level_rgb(p, mid=30, high=70):
+    """A load or a fill in %: green, yellow from mid, red from high."""
+    return RED if p >= high else YELLOW if p >= mid else GREEN
+
+
+def meter(p, n=10):
+    """A bar of n cells for p %: █ full, ░ empty."""
+    k = int(max(0, min(100, p)) * n // 100)
+    return "█" * k + "░" * (n - k)
+
+
+def spark(values, top=100):
+    """A sparkline of values (0..top): ▁ to █."""
+    return "".join(SPARK[1 + min(7, int(max(0, v) * 7 // max(1, top)))] for v in values)
+
+
+def header(g, name, meta="", mode=None):
+    """A section bar: ━━━ name ━━━  meta (name bold, meta dim). Return the next x."""
+    ln = g.line()
+    x = g.text(ln, 0, "━━━ ", S(fg=CYAN if mode else None))
+    x = g.text(ln, x, name, S(fg=CYAN if mode else None, bold=True))
+    x = g.text(ln, x, " ━━━", S(fg=CYAN if mode else None))
+    if meta:
+        x = g.text(ln, x, "  " + meta, S(fg=GREY if mode else None))
+    return ln, x
 
 
 def mid_cut(s, n):
@@ -381,7 +419,7 @@ def render_text(bars, foreign, gpu_list, now, since=None, until=None, color=None
     t0 = since if since is not None else now - WINDOWS["24h"][0]
     t1 = until if until is not None else now + WINDOWS["24h"][1]
     t1 = max(t1, t0 + 60)
-    lab = 16 if width >= 100 else 12
+    lab = 12 if width >= 100 else 11
     cw = width - lab - 1  # chart columns
     col = lambda t: int((t - t0) / (t1 - t0) * cw)  # noqa: E731
     ncol = col(now) if t0 <= now <= t1 else None
@@ -396,10 +434,8 @@ def render_text(bars, foreign, gpu_list, now, since=None, until=None, color=None
         nrun = sum(b["state"] in LIVE for b in bars)
         nq = sum(b["state"] == "queued" for b in bars)
         nwait = sum(b["start"] is None for b in bars)
-        ln = g.line()
-        x = g.text(ln, 0, "gpuq gantt", S(bold=True))
-        x = g.text(ln, x, f"  {time.strftime('%a %d %b %H:%M', time.localtime(now))}"
-                          f"  ·  {hm(t0, now)} → {hm(t1, now)}", S(fg=GREY if mode else None))
+        ln, x = header(g, "gpuq gantt", f"{time.strftime('%a %d %b %H:%M', time.localtime(now))}"
+                                        f"  ·  {hm(t0, now)} → {hm(t1, now)}", mode)
         right = [(f"● {nrun} running", STATE_RGB["running"]), (f"◌ {nq} queued", STATE_RGB["queued"]),
                  (f"‖ {nwait} waiting", STATE_RGB["held"])]
         rtext = "   ".join(t for t, _ in right)
@@ -574,20 +610,13 @@ def render_text(bars, foreign, gpu_list, now, since=None, until=None, color=None
         rows = lane_rows(mine_b)
         c = by_gpu.get(lane)
         fm = sum(m for _, m in foreign.get(lane, []))
-        head = [(f"GPU {lane}", S(bold=True))]
-        if c:
-            used, tot = c["total"] - c["free"], max(1, c["total"])
-            n = 6
-            fill = int(round(used / tot * n))
-            head[0] = (f"GPU {lane}".ljust(lab - 5) + f"{c.get('util', 0):>3}%", S(bold=True))
-            head.append(("▰" * fill + "▱" * (n - fill) + f" {used / 1024:.0f}/{tot / 1024:.0f}G",
-                         S(fg=PALETTE[0] if mode else None)))
-        if fm:
-            head.append((f"+{fm / 1024:.0f}G foreign", S(fg=RED if mode else None)))
         g.line()
+        if c:
+            gpu_head(g, lane, c, mode, f"+{fm / 1024:.0f}G foreign" if fm else "")
         lines = []
         if c:
             sl = g.line()
+            g.text(sl, 2, "mem", S(fg=GREY if mode else None))
             spark(sl, mine_b, lambda b, c=c: c["total"] if b["mode"] == "reserved" and not b["mem_mb"]
                   else (b["mem_mb"] or 0), c["total"])
             lines.append(sl)
@@ -597,10 +626,12 @@ def render_text(bars, foreign, gpu_list, now, since=None, until=None, color=None
                 nxt = r[i + 1][1] if i + 1 < len(r) else cw
                 draw_bar(ln, it, max(it[2] - it[1], nxt - it[1] - 1))
             lines.append(ln)
-        while len(lines) < len(head):
-            lines.append(g.line())
-        for ln, (t, st) in zip(lines, head):
-            g.text(ln, 0, t[:lab], st)
+        if not c:  # no card (gq top): the name in the label column, as compact as before
+            while len(lines) < 1 + bool(fm):
+                lines.append(g.line())
+            g.text(lines[0], 0, f"GPU {lane}"[:lab], S(bold=True))
+            if fm:
+                g.text(lines[1], 0, f"+{fm / 1024:.0f}G foreign"[:lab], S(fg=RED if mode else None))
         now_column(lines)
 
     # CPU core pool
@@ -645,6 +676,8 @@ def render_text(bars, foreign, gpu_list, now, since=None, until=None, color=None
 
     if table:
         g.line()
+        header(g, "jobs", f"{sum(b['state'] in LIVE for b in bars)} running · "
+                          f"{sum(b['state'] == 'queued' for b in bars)} queued", mode)
         job_table(g, bars, now, t0, mode, ucol, me, all_rows)
         if not bars:
             g.text(g.line(), 0, "(no jobs)")
@@ -652,6 +685,30 @@ def render_text(bars, foreign, gpu_list, now, since=None, until=None, color=None
     if height:
         text = "\n".join(text.split("\n")[:height])
     return text
+
+
+def gpu_head(g, lane, c, mode, extra="", x0=0):
+    """One GPU, as a labstatus dashboard shows it:
+    GPU 0  util ████████░░  85%   mem ░░░░░░░░░░  1121/16380 MB.
+    c: the snapshot's card (None: the name alone). Return (line, next x)."""
+    ln = g.line()
+    x = g.text(ln, x0, f"GPU {lane}", S(bold=True))
+    on = bool(mode) and (c is None or c.get("allowed", True))
+    dim = S(fg=GREY if mode else None)
+    if c:
+        u = c.get("util", 0)
+        used, tot = c["total"] - c["free"], max(1, c["total"])
+        m = used * 100 // tot
+        x = g.text(ln, x, "  util ", dim)
+        x = g.text(ln, x, f"{meter(u)} {u:>3}%", S(fg=level_rgb(u)) if on else dim)
+        if c.get("spark"):
+            x = g.text(ln, x, " " + spark(c["spark"]), S(fg=level_rgb(u)) if on else dim)
+        x = g.text(ln, x, "   mem ", dim)
+        x = g.text(ln, x, meter(m), S(fg=level_rgb(m)) if on else dim)
+        x = g.text(ln, x, f" {used / 1024:.0f}/{tot / 1024:.0f}G", PLAIN if on else dim)
+    if extra:
+        x = g.text(ln, x, "   " + extra, S(fg=RED if mode else None))
+    return ln, x
 
 
 def job_table(g, bars, now, t0, mode, ucol, me, all_rows):
@@ -753,9 +810,11 @@ def job_table(g, bars, now, t0, mode, ucol, me, all_rows):
             + " jobs: gq gantt --all", S(fg=GREY if mode else None))
 
 
-FILL = {"done": "#4caf50", "failed": "#e53935", "cancelled": "#9e9e9e",
-        "running": "#1e88e5", "starting": "#1e88e5", "queued": "#80deea", "held": "#ffca28",
-        "trigger": "#ce93d8", "blocked": "#bdbdbd"}
+# One Dark, as the terminal views and a labstatus dashboard
+FILL = {"done": "#4b5263", "failed": "#e06c75", "cancelled": "#3e4451",
+        "running": "#98c379", "starting": "#98c379", "queued": "#56b6c2", "held": "#e5c07b",
+        "trigger": "#c678dd", "blocked": "#5c6370"}
+PAGE_BG, PAGE_FG, PAGE_DIM, PAGE_LINE = "#1a1d23", "#cdd6df", "#7f848e", "#2c313c"
 
 
 
@@ -775,7 +834,11 @@ def render_image(bars, foreign, gpu_list, now, path, since=None, until=None):
     D = lambda t: date2num(dt.datetime.fromtimestamp(t))  # noqa
     lay = layout(bars, gpu_list + [WAIT_LANE])
     nrows = sum(max(1, len(r)) for _, r in lay)
-    fig, ax = plt.subplots(figsize=(12, 1.2 + 0.42 * nrows))
+    plt.rcParams.update({"font.family": "monospace", "text.color": PAGE_FG,
+                         "axes.labelcolor": PAGE_FG, "xtick.color": PAGE_DIM,
+                         "ytick.color": PAGE_FG, "axes.edgecolor": PAGE_LINE})
+    fig, ax = plt.subplots(figsize=(12, 1.2 + 0.42 * nrows), facecolor=PAGE_BG)
+    ax.set_facecolor(PAGE_BG)
     y, ticks, labels, pos = 0, [], [], {}
     for lane, rows in lay:
         h = max(1, len(rows))
@@ -790,27 +853,28 @@ def render_image(bars, foreign, gpu_list, now, path, since=None, until=None):
                 ax.barh(y + i, D(z) - D(a), left=D(a), height=0.8,
                         color=FILL[b["state"]], alpha=0.6 if b["est"] else 1.0,
                         hatch="//" if b["mode"] == "reserved" else None,
-                        edgecolor="#333", linestyle="--" if b["forecast"] else "-",
+                        edgecolor=PAGE_BG, linestyle="--" if b["forecast"] else "-",
                         linewidth=0.8)
                 ax.text(D(a), y + i, store.clean(f" #{b['id']} {b['name']}") +
                         (" (service)" if b.get("service") else ""), va="center", fontsize=7,
-                        clip_on=True)
+                        clip_on=True, color=PAGE_FG if b["state"] in ("done", "cancelled",
+                                                                       "blocked") else PAGE_BG)
                 pos.setdefault(b["id"], (D(a), D(z), y + i))
         y += h
-        ax.axhline(y - 0.5, color="#ddd", linewidth=0.8)
+        ax.axhline(y - 0.5, color=PAGE_LINE, linewidth=0.8)
     for b in bars:
         for d in b["deps"]:
             if d in pos and b["id"] in pos:
                 ax.annotate("", xy=(pos[b["id"]][0], pos[b["id"]][2]),
                             xytext=(pos[d][1], pos[d][2]),
-                            arrowprops=dict(arrowstyle="->", color="#555", lw=0.8))
-    ax.axvline(D(now), color="#d50000", linewidth=1.5)
+                            arrowprops=dict(arrowstyle="->", color=PAGE_DIM, lw=0.8))
+    ax.axvline(D(now), color=FILL["failed"], linewidth=1.5)
     ax.set_xlim(D(t0), D(t1))
     ax.set_ylim(y - 0.5, -0.5)
     ax.set_yticks(ticks, labels)
     ax.xaxis.set_major_formatter(DateFormatter("%m-%d %H:%M"))
-    ax.set_title("gpuq gantt (dashed edge = forecast, pale = estimated duration, "
-                 "hatched = reserved, red = now)", fontsize=9)
+    ax.set_title("━━━ gpuq gantt ━━━  dashed edge = forecast · pale = estimated duration · "
+                 "hatched = reserved · red = now", fontsize=9, loc="left", color=PAGE_FG)
     fig.tight_layout()
-    fig.savefig(path)
+    fig.savefig(path, facecolor=PAGE_BG)
     plt.close(fig)

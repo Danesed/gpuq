@@ -1,40 +1,44 @@
- gpuq top   danilo · 16:56:04   ● 5 running   ◌ 6 queued   ‖ 1 held
+━━━ gpuq top ━━━  alice  17:30:02   ● 5 running   ◌ 6 queued   ‖ 1 held   cores 40/142
+  GPU 0  util ██████░░░░  64% ▃▄▅▅▅▅▅▅▅▅▅▅   mem █████░░░░░ 56/94G   24G free
+      ├─ #6  alice  32.0/40.0G  1h14m  train --lr 1e-4 --epochs 50
+      └─ #7  bob    24.0/30.0G  38m    finetune --model vit-l
+  GPU 1  util █████████░  91% ▇▇▇▇▇▇▇▇▇▇▇▇   mem █████░░░░░ 48/94G   34G free
+      └─ #8  alice  48.0/60.0G  2h32m  train --lr 3e-5 --epochs 80
+  GPU 2  util █░░░░░░░░░  12% ▁▁▁▁▁▁▁▁▁▁▁▁   mem ███░░░░░░░ 29/94G   58G free
+      ├─ #9   carol  14.4/18.0G  26m  sweep lr=0.01
+      └─ #10  carol  14.4/18.0G  20m  sweep lr=0.003
+  GPU 3  util ░░░░░░░░░░   0% ▁▁▁▁▁▁▁▁▁▁▁▁   mem ██░░░░░░░░ 21/94G   73G free
+      └─ pid 4100  alice  20.5G  not gpuq
 
-GPU 0  ██████████▒▒····   24G free of 94G   64%  #6 #7
-GPU 1  ████████▒▒······   34G free of 94G   91%  #8
-GPU 2  █████▒··········   58G free of 94G   12%  #9 #10
-GPU 3  ▓▓▓▓············   73G free of 94G    0%  foreign: pid 2415109 danilo 20.5G
-CPU    40 of 142 cores given to jobs      █ jobs  ▓ foreign (not gpuq)  ▒ kept for running jobs
-
-  ID  STATE      NAME                         GPU    MEM         TIME   USER    INFO
-  6   ● running  train --lr 1e-4 --epochs 50  0      32.0/40.0G  1h12m  danilo  ends 18:44 (in 1h47m)
-▸ 7   ● running  finetune --model vit-l       0      24.0/30.0G  36m    bob     ends 21:20 (in 4h23m)
-  8   ● running  train --lr 3e-5 --epochs 80  1      48.0/60.0G  2h30m  danilo  ends 20:26 (in 3h29m)
-  9   ● running  sweep lr=0.01                2      14.4/18.0G  24m    carol   ends 18:32 (in 1h35m)
-  10  ● running  sweep lr=0.003               2      14.4/18.0G  18m    carol   ends 18:38 (in 1h41m)
-  11  ◌ queued   train --epochs 100           any    80.0G       -      danilo  starts ~18:38 · waits for GPU memory
-  12  ◌ queued   eval --ckpt model.pt         any    12.0G       -      danilo  starts ~22:38 · after #11
-  13  ◌ queued   summary                      any    1.0G        -      danilo  starts ~23:18 · after #12
-  14  ◌ queued   bench --batch 128 (timing)   alone  GPU         -      danilo  starts ~20:26 · waits for a free GPU
-  17  ◌ queued   report                       any    2.0G        -      danilo  waits for a file
-  ↓ 2 below
+━━━ jobs ━━━  5 running · 6 queued · 1 held
+  ID  STATE      NAME                         GPU  MEM         TIME   USER   INFO
+  6   ● running  train --lr 1e-4 --epochs 50  0    32.0/40.0G  1h14m  alice  ends 19:15 (in 1h45m)
+▸ 7   ● running  finetune --model vit-l       0    24.0/30.0G  38m    bob    ends 21:51 (in 4h21m)
+  8   ● running  train --lr 3e-5 --epochs 80  1    48.0/60.0G  2h32m  alice  ends 20:57 (in 3h27m)
+  9   ● running  sweep lr=0.01                2    14.4/18.0G  26m    carol  ends 19:03 (in 1h33m)
+  10  ● running  sweep lr=0.003               2    14.4/18.0G  20m    carol  ends 19:09 (in 1h39m)
+  11  ◌ queued   train --epochs 100           any  80.0G       -      alice  starts ~19:09 · waits for GPU memory
+  12  ◌ queued   eval --ckpt model.pt         any  12.0G       -      alice  starts ~23:09 · after #11
+  13  ◌ queued   summary                      any  1.0G        -      alice  starts ~23:49 · after #12
+  ↓ 4 below
   5 finished jobs hidden · 1 of yours failed today · f shows them
 
-Thu 10 Dec       15:00             now 16:56    18:00     19:00     20:00     21:00     22:00     23:00      Fri 11    01:00     02:00
-                 ┬───────────────────▼──────────┬─────────┬─────────┬─────────┬─────────┬─────────┬──────────┬─────────┬─────────┬─────────
+━━━ timeline ━━━  15:30 → 03:30
+Thu 10 Dec        16:00         now 17:30         19:00     20:00      21:00     22:00      23:00     Fri 11     01:00      02:00     03:00
+             ─────┬───────────────▼───────────────┬─────────┬──────────┬─────────┬──────────┬─────────┬──────────┬──────────┬─────────┬─────
 
-GPU 0                    █#6 train --lr 1e-4 --epochs 50 · ends 18:44 · 1h12m     ╌#15 train --lr 1e-5 · at 21:20 · 8h00m╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
-                               █#7 finetune --model vit-l · ends 21:20 · 36m · bob                    ╌#13 summary · at 23:18 · 5m
+GPU 0                █#6 train --lr 1e-4 --epochs 50 · ends 19:15 · 1h14m       ╌#15 train --lr 1e-5 · at 21:51 · 8h╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+                           █#7 finetune --model vit-l · ends 21:51 · 38m · bob▓▓                     ╌#13 summary · at 23:49 · 5m
 
-GPU 1            █#8 train --lr 3e-5 --epochs 80 · ends 20:26 · 2h30m▓▓▓
-                                     ┃                                  ╌▣#14 bench --batch 128 (timing) · at 20:26 · 1h00m
+GPU 1        █#8 train --lr 3e-5 --epochs 80 · ends 20:57 · 2h32m▓▓▓▓▓
+                                  ┃                                   ╌▣#14 bench --batch 128 (timing) · at 20:57 · 1h
 
-GPU 2                            █#9 sweep lr=0.01▓▓▓ ╌#11 train --epochs 100 · at 18:38 · 4h00m
-                                  █#10 sweep lr=0.003 · ends 18:38 · 18m · carol
+GPU 2                        █#9 sweep lr=0.01▓▓▓▓ ╌#11 train --epochs 100 · at 19:09 · 4h╌╌╌╌
+                              █#10 sweep lr=0.003 · ends 19:09 · 20m · carol
 
-GPU 3                                ┃                                                         ╌#12 eval --ckpt model.pt · at 22:38 · 40m
-+21G foreign                         ┃
+GPU 3                             ┃                                                           ╌#12 eval --ckpt model.pt · at 23:09 · 40m
++21G foreign                      ┃
 
-WAIT 2           ◇ #17 report (trigger: file)   ‖ #16 export (held)
+WAIT 2       ◇ #17 report (trigger: file)   ‖ #16 export (held)
 
 ↑↓ select   l log   h hold   c cancel   r retry   / search   f finished   ? all keys   q quit

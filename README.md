@@ -205,8 +205,10 @@ commands by task.
 AI agents and scripts: read [AGENTS.md](AGENTS.md) (the same text as `gq help agents`). The
 tables are for people; `gq ls --json`, `gq show ID --json` and `gq status --json` are for programs.
 
-**`gq top`** — a live terminal view: the GPUs, the jobs that run or wait, and the timeline.
-Arrow keys select a job. `l` log, `h` hold/release, `c` cancel, `r` retry, `/` search,
+**`gq top`** — a live terminal view: the GPUs, the jobs that run or wait, and the timeline,
+in the look of a labstatus dashboard. Each GPU shows its load and memory as bars (green, yellow
+from 30 %, red from 70 %) and a sparkline of the last loads, with its jobs and the processes
+outside gpuq as a tree under it. Arrow keys select a job. `l` log, `h` hold/release, `c` cancel, `r` retry, `/` search,
 `f` shows the finished jobs (hidden at first), `t` hides the timeline, `?` lists every key, `q` quits.
 
 ![gq top](docs/img/top.png)
@@ -258,35 +260,37 @@ Finished and running jobs use real times; queued jobs use a forecast (see
 The same view as plain text (a pipe, or `--no-color`):
 
 ```
-gpuq gantt  Thu 10 Dec 13:10  ·  11:40 → 17:40              ● 14 running   ◌ 54 queued   ‖ 6 waiting
-● alice (you)  ● bob  ● carol  ● dave   ██ running  ▓▓ forecast rest  ▓▒░ end unknown  ╌╌ queued
-Thu 10 Dec           12:00         now 13:10     14:00        15:00         16:00         17:00
-                 ────┬───────────────▼───────────┬────────────┬─────────────┬─────────────┬─────────
+━━━ gpuq gantt ━━━  Thu 10 Dec 17:30  ·  15:30 → 23:30                            ● 5 running   ◌ 5 queued   ‖ 2 waiting
+● alice (you)  ● bob  ● carol   ██ running  ▓▓ forecast rest  ▓▒░ end unknown  ╌╌ queued  ── finished  ✕ failed
+Thu 10 Dec         16:00             now 17:30             19:00         20:00        21:00        22:00         23:00
+             ──────┬───────────────────▼───────────────────┬─────────────┬────────────┬────────────┬─────────────┬──────
 
-GPU 0       64%  ···▃▃▃▃▃▃▃▃▃▆▆▆▆▆▆▆▆▆████████████████████████▄▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▇▇▇▇▇▇▇▇▇▇▇▇▇▄▇
-▰▰▰▰▱▱ 56/94G       █#6 train --lr 1e-4 --epochs 50 · ends 14:55 · 1h15m             ╌#88 train … 08
-                            █#7 finetune --model vit-l · ends 17:31 · 39m · bob▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓  ╌
-                                     █#80 train --cfg 00 · ends 13:30 · 0m · bob     ╌#90 sweep… 10
-                                     ┃    ╌#89 eval --cfg 09 · at 13:30 · 1h30m                    ╌
+GPU 0  util ██████░░░░  64%   mem █████░░░░░ 56/94G
+  mem        ··········▃▃▃▃▃▃▃▃▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇
+                       █#6 train --lr 1e-4 --epochs 50 · ends 19:15 · 1h14m                       ╌#15 tra…-5 · at 21:51
+                               █#7 finetune --model vit-l · ends 21:51 · 38m · bob▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓
 
-GPU 1       91%  ▅▅▅▅▅▅▅▅▅▅▇▇▇▇▇▇▇▇▇▇█████████████████████▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▅▅██████████████▆
-▰▰▰▰▱▱ 63/94G    █#8 train --lr 3e-5 --epochs 80 · ends 16:37 · 2h33m▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓              ╌
-                           █#79 pretrain --2gpu · ends 16:25 · 45m▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓   ╌▣#14 bench…g)
-                                     █#81 eval --cfg 01 · ends 14:37 · 3m                          ╌
-
+GPU 1  util █████████░  91%   mem █████░░░░░ 48/94G
+  mem        ▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅█████████████·· idle from 21:55 ··
+             █#8 train --lr 3e-5 --epochs 80 · ends 20:57 · 2h32m▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓
+                                       ┃                                              ╌▣#14 bench …ing) · at 20:57 · 1h
 …
-CPU 84/142       ▁▁▁▁▁▁▁▁▁▁▂▂▂▂▃▃▃▃▃▃▃▅▅▅▅▅▅▅▅▅▄▄▄▄▃▃▃▃▃▃▃▃▃▃▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▃▃▃▃▃▃▃▃▃▃▃▃▃▂▂
+CPU 40/142   ▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁
 
-ID   USER      NAME                        STATE     GPU  MEM         START   TIME   END
-8    ● alice   train --lr 3e-5…-epochs 80  running   1    48.0/60.0G  10:37   2h33m  16:37 (3h26m)
-6    ● alice   train --lr 1e-4…-epochs 50  running   0    32.0/40.0G  11:55   1h15m  14:55 (1h44m)
-78   ● alice   llm-eval --shard 1          running   3    14.6/24.0G  12:25   45m    13:55 (44m)
+WAIT 2       ◇ #17 report (trigger: file)   ‖ #16 export (held)
+
+━━━ jobs ━━━  5 running · 5 queued
+ID  USER     NAME                         STATE    GPU  MEM         START   TIME   END            NOTE
+8   ● alice  train --lr 3e-5 --epochs 80  running  1    48.0/60.0G  14:57   2h32m  20:57 (3h27m)
+6   ● alice  train --lr 1e-4 --epochs 50  running  0    32.0/40.0G  16:15   1h14m  19:15 (1h45m)
+7   ● bob    finetune --model vit-l       running  0    24.0/30.0G  16:51   38m    21:51 (4h21m)
+9   ● carol  sweep lr=0.01                running  2    14.4/18.0G  17:03   26m    19:03 (1h33m)
 ```
 
 How to read it:
 
-- One lane per GPU. The header gives the GPU's utilisation and memory used / total (and the
-  memory of processes outside gpuq). The first row is the memory over time (`▁` to `█` = 0 to
+- One lane per GPU. Its header line gives the GPU's load and memory used / total as bars
+  (green, yellow from 30 %, red from 70 %), and the memory of processes outside gpuq. The first row is the memory over time (`▁` to `█` = 0 to
   the GPU's size, coloured by the user who holds the most); `·` = no job of ours (idle).
 - One row per job that shares the GPU; labels never overlap (a long name is cut in the
   middle, so its tail stays visible). A running job is solid (`█`) up to now, then its
@@ -305,9 +309,11 @@ ISO times), `--all` (the whole history, and every job in the table), `--gpus 2`,
 `top`; Ctrl-C ends; one status call per redraw), `--width N` (default: the terminal's),
 `--color auto|always|never` and `--no-color`. Colour is off when `NO_COLOR` is set, when
 `TERM=dumb`, and when the output is not a terminal (a pipe or a file gets plain text).
-Truecolor when `COLORTERM` says so, else the 256-colour palette. Other outputs: `--png FILE` /
-`--pdf FILE` (needs matplotlib) and `--html FILE` (one self-contained page with tooltips;
-`--watch N` keeps it fresh).
+The main colours are the 8 plain ANSI colours (your terminal's theme), grey is dim; other
+shades are truecolor when `COLORTERM` says so, else the 256-colour palette. Other outputs:
+`--png FILE` / `--pdf FILE` (needs matplotlib) and `--html FILE` (one self-contained page with
+tooltips; `--watch N` keeps it fresh). The image and the dark theme of the page use the same
+One Dark palette.
 
 ![gantt png](docs/img/gantt.png)
 

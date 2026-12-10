@@ -8,7 +8,8 @@ import textwrap
 import time
 
 from . import gantt, store
-from .gantt import GREY, LIVE, PLAIN, RED, STATE_RGB, Grid, S, dur, hm, mid_cut
+from .gantt import (CYAN, GREY, LIVE, ORANGE, PLAIN, RED, STATE_RGB, YELLOW, Grid, S, dur, hm,
+                    mid_cut)
 from .store import clean, fmt_mem
 
 STATE = {"PENDING": "queued", "HELD": "held", "ADMITTED": "starting", "STARTING": "starting",
@@ -16,10 +17,8 @@ STATE = {"PENDING": "queued", "HELD": "held", "ADMITTED": "starting", "STARTING"
 GLYPH = {"running": "●", "starting": "●", "queued": "◌", "held": "‖", "done": "✓",
          "failed": "✕", "cancelled": "–"}
 ORDER = {"running": 0, "starting": 0, "queued": 1, "held": 2}
-ORANGE = (255, 159, 10)
 BAR = 16  # cells of a GPU memory bar
-ACCENT, SELBG = (94, 158, 255), (38, 52, 84)
-YELLOW = (255, 214, 10)
+ACCENT, SELBG = CYAN, (44, 49, 60)
 INFO_COLOR = ("running", "starting", "queued", "held")
 
 
@@ -215,6 +214,48 @@ def gpu_lines(g, snap, mode):
                                ("reserved", "▒ kept for running jobs")) if key in seen]
     g.text(g.line(), 0, f"CPU    {k['used']} of {k['pool']} cores given to jobs"
            + ("      " + "  ".join(legend) if legend else ""), S(fg=GREY) if mode else PLAIN)
+
+
+def gpu_tree(g, snap, mode, cap=3, hist=None):
+    """`gq top`: each GPU as a labstatus dashboard shows it, its jobs and the
+    processes outside gpuq as a tree under it (at most cap lines each).
+    hist: GPU index -> the last utilisation samples (a sparkline)."""
+    jobs = {j["id"]: j for j in snap["jobs"]}
+    users = [j["user"] for j in snap["jobs"]] + [f.get("user", "?") for c in snap["gpus"]
+                                                 for f in c["foreign"]]
+    colors = gantt.user_colors(users, snap["me"]["user"])
+    dim = S(fg=GREY) if mode else PLAIN
+    for c in snap["gpus"]:
+        ln, x = gantt.gpu_head(g, c["index"], dict(c, spark=(hist or {}).get(c["index"])), mode,
+                               x0=2)
+        on = bool(mode) and c["allowed"]
+        if c["allowed"]:
+            x = g.text(ln, x, f"   {gb(c['avail'])} free",
+                       S(fg=free_rgb(c["avail"], c["total"]), bold=True) if on else PLAIN)
+        else:
+            x = g.text(ln, x, "   not used by gpuq", dim)
+        items = []
+        for jid in c["jobs"]:
+            j = jobs.get(jid)
+            if j:
+                items.append([(("▣" if jid in c["reserved_by"] else "") + f"#{jid}", S(bold=True)),
+                              (clean(j["user"]), S(fg=colors.get(j["user"])) if mode else PLAIN),
+                              (mem_text(j), PLAIN), (run_time(j, snap["now"]), dim),
+                              (clean(j["name"]).strip(), dim)])
+        for f in c["foreign"]:
+            u = clean(f.get("user", "?"))
+            items.append([(f"pid {f['pid']}", dim),
+                          (u, S(fg=colors.get(f.get("user", "?"))) if mode else PLAIN),
+                          (fmt_mem(f["mem"]), PLAIN),
+                          ("not gpuq", S(fg=ORANGE) if mode else PLAIN)])
+        if len(items) > cap:  # the last line names the rest
+            items = items[:cap - 1] + [[("… " + " ".join(it[0][0] for it in items[cap - 1:]), dim)]]
+        wid = [max((len(it[k][0]) for it in items if len(it) > k), default=0) for k in range(4)]
+        for n, it in enumerate(items):
+            ln = g.line()
+            x = g.text(ln, 6, ("└─ " if n == len(items) - 1 else "├─ "), dim)
+            for k, (t, st) in enumerate(it):
+                x = g.text(ln, x, (t.ljust(wid[k]) if k < 4 else t) + "  ", st)
 
 
 def hint(g, text, mode):

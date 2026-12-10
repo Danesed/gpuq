@@ -1,41 +1,42 @@
-gpuq gantt  Thu 10 Dec 15:14  ·  09:14 → Fri 09:14                              ● 5 running   ◌ 5 queued   ‖ 2 waiting
-● danilo (you)  ● bob  ● carol   ██ running  ▓▓ forecast rest  ▓▒░ end unknown  ╌╌ queued  ── finished  ✕ failed
-Thu 10 Dec                  12:00       now 15:14    18:00        21:00        Fri 11      03:00        06:00
-                 ───────────┬─────────────▼──────────┬────────────┬────────────┬───────────┬────────────┬─────────────
+━━━ gpuq gantt ━━━  Thu 10 Dec 17:30  ·  15:30 → 23:30                            ● 5 running   ◌ 5 queued   ‖ 2 waiting
+● alice (you)  ● bob  ● carol   ██ running  ▓▓ forecast rest  ▓▒░ end unknown  ╌╌ queued  ── finished  ✕ failed
+Thu 10 Dec         16:00             now 17:30             19:00         20:00        21:00        22:00         23:00
+             ──────┬───────────────────▼───────────────────┬─────────────┬────────────┬────────────┬─────────────┬──────
 
-GPU 0       64%  ▄▄▄▄▄▄▄▄▁▁▁·········▃▃▃▆▆▆▆▆▆▆▆▆▆▃▃▃▃▃▃▃▃▃▃▃▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇· idle from Fri 03:32 ··
-▰▰▰▰▱▱ 56/94G    ─#2 trai…-4 · 4h18m █#6 train --lr …chs 50 ╌#15 train --lr 1e-5 · at 19:38 · 8h00m
-                        ─#4 eval -….pt █#7 fin…-l · ends 19:38 · 36m ╌#13 summary · at 21:36 · 5m
+GPU 0  util ██████░░░░  64%   mem █████░░░░░ 56/94G
+  mem        ··········▃▃▃▃▃▃▃▃▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇
+                       █#6 train --lr 1e-4 --epochs 50 · ends 19:15 · 1h14m                       ╌#15 tra…-5 · at 21:51
+                               █#7 finetune --model vit-l · ends 21:51 · 38m · bob▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓
 
-GPU 1       91%  · idle 3h33m ··▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅████···················· idle from 19:41 ····················
-▰▰▰▱▱▱ 48/94G                  █#8 train --lr 3e-5 --epochs 80 · ends 18:44 · 2h30m
-                                          ┃             ╌▣#14 bench --batch 128 (timing) · at 18:44 · 1h00m
+GPU 1  util █████████░  91%   mem █████░░░░░ 48/94G
+  mem        ▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅█████████████·· idle from 21:55 ··
+             █#8 train --lr 3e-5 --epochs 80 · ends 20:57 · 2h32m▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓
+                                       ┃                                              ╌▣#14 bench …ing) · at 20:57 · 1h
 
-GPU 2       12%  ······ idle 5h42m ······▃▃▃▃▃▃▃▃▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇················· idle from 20:53 ··················
-▰▰▱▱▱▱ 29/94G                           █#9▓▓▓▓▓ ╌#11 train --epochs 100 · at 16:56 · 4h00m
-                                        █#10 sweep lr=0.003 · ends 16:56 · 18m · carol
+GPU 2  util █░░░░░░░░░  12%   mem ███░░░░░░░ 29/94G
+  mem        ···· idle 1h34m ·····▂▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▂▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇····
+                                 █#9 sweep …0.01 · ends 19:03 ╌#11 train --epochs 100 · at 19:09 · 4h╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+                                   █#10 sweep lr=0.003 · ends 19:09 · 20m · carol
 
-GPU 3        0%  ···········▆▆▆···········┃idle 8h19m ············▁▁▁················ idle from 21:35 ················
-▰▱▱▱▱▱ 21/94G               ─#5 bench --batch 64 · 42m · carol    ╌#12 eval --ckpt model.pt · at 20:56 · 40m
-+21G foreign                              ┃
+GPU 3  util ░░░░░░░░░░   0%   mem ██░░░░░░░░ 21/94G   +21G foreign
+  mem        ··························┃·················· idle 7h42m ··············································▁▁▁▁
+                                       ┃                                                                           ╌#12╌
 
-CPU 40/142       ▁▁▁▁▁▁▁▁▁▁▁▁▁▁·▁▁▁▁▁▁▁▁▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁· idle from Fri 03:32 ··
+CPU 40/142   ▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁
 
-WAIT 2           ◇ #17 report (trigger: file)   ‖ #16 export (held)
+WAIT 2       ◇ #17 report (trigger: file)   ‖ #16 export (held)
 
-ID  USER      NAME                         STATE    GPU  MEM         START   TIME   END
-8   ● danilo  train --lr 3e-5 --epochs 80  running  1    48.0/60.0G  12:44   2h30m  18:44 (3h29m)
-6   ● danilo  train --lr 1e-4 --epochs 50  running  0    32.0/40.0G  14:02   1h12m  17:02 (1h47m)
-7   ● bob     finetune --model vit-l       running  0    24.0/30.0G  14:38   36m    19:38 (4h23m)
-9   ● carol   sweep lr=0.01                running  2    14.4/18.0G  14:50   24m    16:50 (1h35m)
-10  ● carol   sweep lr=0.003               running  2    14.4/18.0G  14:56   18m    16:56 (1h41m)
-11  ● danilo  train --epochs 100           queued   2    80.0G       ~16:56  4h00m  ~20:56
-14  ● danilo  bench --batch 128 (timing)   queued   1    GPU         ~18:44  1h00m  ~19:44
-15  ● danilo  train --lr 1e-5              queued   0    85.0G       ~19:38  8h00m  ~Fri 03:38
-12  ● danilo  eval --ckpt model.pt         queued   3    12.0G       ~20:56  40m    ~21:36
-13  ● danilo  summary                      queued   0    1.0G        ~21:36  5m     ~21:41
-16  ● danilo  export                       held     1×?  8.0G        -       -      -
-17  ● danilo  report                       trigger  1×?  2.0G        -       -      -
-5   ● carol   bench --batch 64             done     3    70.0G       11:56   42m    12:38
-4   ● danilo  eval --ckpt best.pt          done     0    13.0G       11:08   42m    11:50
-2   ● bob     train --lr 3e-4              done     0    42.0G       06:44   4h18m  11:02
+━━━ jobs ━━━  5 running · 5 queued
+ID  USER     NAME                         STATE    GPU  MEM         START   TIME   END            NOTE
+8   ● alice  train --lr 3e-5 --epochs 80  running  1    48.0/60.0G  14:57   2h32m  20:57 (3h27m)
+6   ● alice  train --lr 1e-4 --epochs 50  running  0    32.0/40.0G  16:15   1h14m  19:15 (1h45m)
+7   ● bob    finetune --model vit-l       running  0    24.0/30.0G  16:51   38m    21:51 (4h21m)
+9   ● carol  sweep lr=0.01                running  2    14.4/18.0G  17:03   26m    19:03 (1h33m)
+10  ● carol  sweep lr=0.003               running  2    14.4/18.0G  17:09   20m    19:09 (1h39m)
+11  ● alice  train --epochs 100           queued   2    80.0G       ~19:09  4h     ~23:09         wait: GPU memory
+14  ● alice  bench --batch 128 (timing)   queued   1    GPU         ~20:57  1h     ~21:57         wait: GPU free
+15  ● alice  train --lr 1e-5              queued   0    85.0G       ~21:51  8h     ~Fri 05:51     wait: GPU memory
+12  ● alice  eval --ckpt model.pt         queued   3    12.0G       ~23:09  40m    ~23:49         wait: after 11
+13  ● alice  summary                      queued   0    1.0G        ~23:49  5m     ~23:54         wait: after 12
+16  ● alice  export                       held     1×?  8.0G        -       -      -              held
+17  ● alice  report                       trigger  1×?  2.0G        -       -      -              trigger: file

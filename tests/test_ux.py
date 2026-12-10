@@ -245,6 +245,9 @@ def test_tui_frames(env):
     assert "\x1b[" not in "\n".join(lines)                           # no colour unless asked
     colored, _ = tui.frame(snap, sel=3, width=120, height=40, color=True)
     assert "\x1b[" in colored[0] and len(colored) == 40
+    assert lines[0].startswith("━━━ gpuq top ━━━")                  # the labstatus look
+    assert any(t.startswith("  GPU 0  util ") and "░" in t for t in lines)
+    assert any(t.startswith("━━━ jobs ━━━") for t in lines)
     lines, _ = tui.frame(snap, width=100, height=30, keys=True)
     assert any("pin it to GPUs" in t for t in lines)
     lines, _ = tui.frame(snap, width=130, height=30, query="job7job7", mine_only=True)
@@ -258,6 +261,35 @@ def test_tui_frames(env):
     assert done not in ids and any("1 finished jobs hidden" in t for t in lines)
     lines, ids = tui.frame(snap, width=100, height=30, finished=True)
     assert done in ids and not any("hidden" in t for t in lines)
+
+
+def test_top_gpu_tree_and_sparkline():
+    """gq top: each GPU as a labstatus dashboard shows it, its jobs as a tree under it;
+    the 6 main colours print as plain 8-colour ANSI codes."""
+    job = dict(id=6, user="alice", uid=1, name="train", state="RUNNING", mem_mb=40960,
+               mode="shareable", start_ts=1_800_000_000 - 4500, end_ts=None, used={0: 32768},
+               gpus="0", gpu_ids=None, ngpus=1, prio=0, reason=None, seq=1, cores=0)
+    card = dict(index=0, total=96000, free=40000, util=85, allowed=True, ours_used=32768,
+                foreign_used=3000, reserved=0, avail=38000, jobs=[6], reserved_by=[],
+                foreign=[dict(pid=4242, mem=3000, user="bob")])
+    snap = dict(now=1_800_000_000, me=dict(user="alice", uid=1), gpus=[card], jobs=[job],
+                bars=[], cores=dict(pool=32, used=8, free=24), config=dict(gpus="all"))
+    lines, _ = tui.frame(snap, width=120, height=40, hist={0: [0, 50, 100]}, timeline=False)
+    gpu = next(t for t in lines if t.startswith("  GPU 0"))
+    assert "util ████████░░  85% ▁▄█" in gpu and "mem █████░░░░░ 55/94G" in gpu
+    job_ln, proc_ln = lines[lines.index(gpu) + 1], lines[lines.index(gpu) + 2]
+    assert job_ln.startswith("      ├─ ") and job_ln.split()[1:6] == \
+        ["#6", "alice", "32.0/40.0G", "1h15m", "train"]
+    assert proc_ln.startswith("      └─ ") and proc_ln.split()[1:] == \
+        ["pid", "4242", "bob", "2.9G", "not", "gpuq"]
+    colored, _ = tui.frame(snap, width=120, height=40, color=True)
+    assert "\x1b[0;31m" in "\n".join(colored) and "\x1b[0;1;36m" in colored[0]
+
+
+def test_compact_ages():
+    from gpuq.gantt import dur
+    assert [dur(s) for s in (20, 420, 4 * 3600, 4 * 3600 + 720, 3 * 86400 + 5 * 3600)] == \
+        ["<1m", "7m", "4h", "4h12m", "3d5h"]
 
 
 def test_nvml_reader_with_fake_module(monkeypatch):

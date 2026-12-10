@@ -1,6 +1,7 @@
 """`gq top`: a live view with keys (standard library, no curses).
 
-One screen, top to bottom: the GPUs, the jobs (the same table as `gq`), the
+One screen, top to bottom: the GPUs (each with its jobs as a tree, in the
+look of a labstatus dashboard), the jobs (the same table as `gq`), the
 timeline, the keys. Colours are those of `gq` and `gq gantt`.
 Keys: arrows or j/k select a job; l log; h hold/release; c cancel (asks y/n);
 r retry; +/- priority; [ ] move up/down; p pin GPUs; m switch mode; g shared
@@ -48,8 +49,9 @@ def gantt_plain(line):
 
 
 def frame(snap, sel=0, width=120, height=40, query="", mine_only=False, msg="", color=False,
-          timeline=True, keys=False, finished=False):
-    """Return (lines, job ids in list order). Always `height` lines."""
+          timeline=True, keys=False, finished=False, hist=None):
+    """Return (lines, job ids in list order). Always `height` lines.
+    hist: GPU index -> the last utilisation samples."""
     mode = gantt.color_mode(color)
     me, now = snap["me"], snap["now"]
     ended = [j for j in snap["jobs"] if view.state_of(j) not in view.ORDER]
@@ -62,11 +64,9 @@ def frame(snap, sel=0, width=120, height=40, query="", mine_only=False, msg="", 
     sel = max(0, min(sel, len(ids) - 1))
 
     g = Grid(width - 1)
-    ln = g.line()
-    x = g.text(ln, 0, " gpuq top ", S(fg=gantt.INK, bg=view.ACCENT, bold=True) if mode
-               else PLAIN)
-    x = g.text(ln, x, f"  {clean(me['user'])} · {time.strftime('%H:%M:%S', time.localtime(now))}",
-               S(fg=GREY) if mode else PLAIN)
+    k = snap["cores"]
+    ln, x = gantt.header(g, "gpuq top", f"{clean(me['user'])}  "
+                         f"{time.strftime('%H:%M:%S', time.localtime(now))}", mode)
     live = [j for j in snap["jobs"] if view.state_of(j) in view.ORDER]
     for st in ("running", "queued", "held"):
         n = sum(view.state_of(j) in ((st, "starting") if st == "running" else (st,)) for j in live)
@@ -75,15 +75,16 @@ def frame(snap, sel=0, width=120, height=40, query="", mine_only=False, msg="", 
                        S(fg=gantt.STATE_RGB[st], bold=True) if mode else PLAIN)
     flt = " · ".join(t for t in (f"search: {query}" if query else "",
                                  "my jobs only" if mine_only else "") if t)
+    x = g.text(ln, x, f"   cores {k['used']}/{k['pool']}", S(fg=GREY) if mode else PLAIN)
     if flt:
         g.text(ln, x, "   " + flt, S(fg=view.YELLOW, bold=True) if mode else PLAIN)
+    ngpu = max(1, len(snap["gpus"]))
+    view.gpu_tree(g, snap, mode, cap=max(1, min(3, (height - 32) // ngpu)), hist=hist)
     g.line()
-    view.gpu_lines(g, snap, mode)
-    g.line()
-    head = len(g.lines)
+    head = len(g.lines) + 1                               # + the jobs bar
 
     if keys:
-        g.text(g.line(), 0, "Keys", S(bold=True))
+        gantt.header(g, "keys", "", mode)
         for key, word in HELP:
             ln = g.line()
             g.text(ln, 2, key, S(fg=view.ACCENT if mode else None, bold=True))
@@ -97,7 +98,10 @@ def frame(snap, sel=0, width=120, height=40, query="", mine_only=False, msg="", 
             foreign = {c["index"]: [(f["pid"], f["mem"]) for f in c["foreign"]]
                        for c in snap["gpus"]}
             bars = [b for b in snap["bars"] if b["state"] not in ("done", "failed", "cancelled")]
-            chart = [""] + gantt.render_text(
+            bar = Grid(width - 1)
+            gantt.header(bar, "timeline", f"{gantt.hm(now - 2 * 3600)} → "
+                                          f"{gantt.hm(now + 10 * 3600)}", mode)
+            chart = ["", bar.render(mode)] + gantt.render_text(
                 bars, foreign, lanes, now, now - 2 * 3600, now + 10 * 3600,
                 color=color, width=width - 1, table=False, me=me["user"], head=False,
             ).split("\n")
@@ -110,6 +114,7 @@ def frame(snap, sel=0, width=120, height=40, query="", mine_only=False, msg="", 
         room = max(3, height - head - 5 - len(chart))     # table head, 2 hint lines, gap, keys
         room = min(room, max(3, len(jobs)))
         top = max(0, min(sel - room + 1, len(jobs) - room))
+        gantt.header(g, "jobs", view.counts(jobs) if jobs else "", mode)
         if jobs:
             view.job_table(g, jobs[top:top + room], snap["bars"], now, me["user"], mode,
                            sel=ids[sel])
@@ -182,6 +187,7 @@ def _loop(fd, out, cooked):
     import tty
     sel, query, mine_only, msg, snap, last = 0, "", False, "", None, 0.0
     timeline, keys, finished = True, False, False
+    hist = {}                                             # GPU -> last 12 utilisations
 
     def prompt(text):
         """Ask on the last line; the terminal edits the line (cooked mode)."""
@@ -199,13 +205,15 @@ def _loop(fd, out, cooked):
         if time.time() - last >= 2:
             try:
                 snap, last = api.call("snapshot"), time.time()
+                for c in snap["gpus"]:
+                    hist[c["index"]] = (hist.get(c["index"], []) + [c["util"]])[-12:]
             except UserError as e:
                 msg, last = str(e), time.time()
         size = shutil.get_terminal_size((120, 40))
         w, h = size.columns, size.lines
         if snap:
             lines, ids = frame(snap, sel, w, h, query, mine_only, msg, color=None,
-                               timeline=timeline, keys=keys, finished=finished)
+                               timeline=timeline, keys=keys, finished=finished, hist=hist)
         else:
             lines, ids = [msg or "waiting for gpuq ..."], []
         draw(out, lines)
