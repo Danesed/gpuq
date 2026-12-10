@@ -9,6 +9,10 @@
 #      queue when the daemon is down (they report the problem instead)
 #   5. installs and starts the systemd unit gpuq.service
 #      (state in /var/lib/gpuq, socket /run/gpuq/gpuq.sock)
+#   6. writes /opt/gpuq/VERSION: the version, the git commit of the source (if
+#      it is a git checkout) and the date (gq version shows it)
+# To update later from GitHub: sudo gq upgrade (it fetches a fresh copy into a
+# root-only folder and runs that copy's install.sh).
 # Install from a copy that only root can change (for example a fresh clone in
 # /root or /usr/src). The code runs as root: if a user can edit the source
 # folder, that user controls root. The script refuses such a folder unless
@@ -101,6 +105,24 @@ if (( ${#problems[@]} )); then
 fi
 
 SRC="$REAL"  # from here on, only the checked path
+
+# The git commit of the source, read from its files: no git process, so no
+# repository setting of the source runs. "unknown" if it is no git checkout.
+head_commit() {
+  local g="$1/.git" h r
+  [[ -f "$g/HEAD" ]] || { echo unknown; return; }
+  h="$(head -c 200 "$g/HEAD")"
+  if [[ "$h" == "ref: "* ]]; then
+    r="${h#ref: }"
+    if [[ ! "$r" =~ ^refs/[A-Za-z0-9._/-]+$ || "$r" == *..* ]]; then echo unknown; return; fi
+    if [[ -f "$g/$r" ]]; then h="$(head -c 64 "$g/$r")"
+    else h="$(grep -m1 -- " $r\$" "$g/packed-refs" 2>/dev/null | cut -c1-40 || true)"; fi
+  fi
+  h="${h%%[[:space:]]*}"
+  if [[ "$h" =~ ^[0-9a-f]{40}$ ]]; then echo "$h"; else echo unknown; fi
+}
+COMMIT="$(head_commit "$SRC")"
+VERSION="$(sed -n 's/^__version__ = "\([0-9A-Za-z.+-]*\)"$/\1/p' "$SRC/gpuq/__init__.py")"
 echo "== gpuq system install$([[ $DRY == 1 ]] && echo ' (dry run: nothing is changed)')"
 getent group gpuq >/dev/null || run groupadd --system gpuq
 # On an upgrade, stop the daemon while its files change (jobs keep running:
@@ -118,6 +140,12 @@ done
 run install -m 0755 -o root -g root "$SRC/bin/gq" "$PREFIX/bin/gq"
 run install -m 0755 -o root -g root "$SRC/bin/gpuq" "$PREFIX/bin/gpuq"  # its name makes it a prefix
 run install -m 0644 -o root -g root "$SRC/LICENSE" "$PREFIX/LICENSE"
+echo "+ write $PREFIX/VERSION (gpuq ${VERSION:-?}, commit $COMMIT)"
+if [[ $DRY == 0 ]]; then
+  printf 'version=%s\ncommit=%s\ninstalled=%s\n' "${VERSION:-unknown}" "$COMMIT" \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$PREFIX/VERSION"
+  chmod 0644 "$PREFIX/VERSION"
+fi
 for name in gq gpuq; do
   echo "+ write /usr/local/bin/$name"
   if [[ $DRY == 0 ]]; then

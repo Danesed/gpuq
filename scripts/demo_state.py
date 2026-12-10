@@ -6,6 +6,8 @@ No real GPU is used: a fake nvidia-smi reports 4 GPUs, and the jobs are
 
 Usage:
   python scripts/demo_state.py DIR          build it (prints the env to export)
+  python scripts/demo_state.py DIR --many   the same, plus ~120 more jobs of 4 users
+                                            (to check the views with a busy queue)
   eval "$(python scripts/demo_state.py DIR --env)"; gq ui     look at it
   python scripts/demo_state.py DIR --stop   kill the demo processes
 """
@@ -23,6 +25,7 @@ def envvars(d):
     return {"GPUQ_HOME": f"{d}/state", "HOME": f"{d}/home", "GPUQ_NVSMI": FAKE,
             "GPUQ_FAKE_STATE": f"{d}/smi.json", "GPUQ_NO_AUTOSTART": "1",
             "GPUQ_SOCKET": f"{d}/none.sock", "GPUQ_SYS_NODE": f"{d}/nodes",
+            "GPUQ_SYSTEM_MARKER": f"{d}/no_marker",  # private mode also on a system host
             "PYTHONPATH": ROOT}
 
 
@@ -117,6 +120,8 @@ def main():
     api.submit(["python", "export.py"], mem="8G", est="20m", hold=True, **W)
     api.submit(["python", "report.py"], mem="2G", est="10m", when_file=f"{cwd}/ready.flag",
                **W)
+    if "--many" in sys.argv:
+        many(api, db, s, W, now, smi, save, pids)
     s.tick()
     # other users (labels only)
     for jid, (uid, user) in zip([ids[1], ids[3], ids[4]], [(5001, "bob"), (5002, "carol"),
@@ -128,6 +133,53 @@ def main():
         json.dump(pids, f)
     print(f"demo ready in {d}. Look at it:\n  eval \"$(python {sys.argv[0]} {d} --env)\"; "
           f"gq ui\nStop it: python {sys.argv[0]} {d} --stop")
+
+
+def many(api, db, s, W, now, smi, save, pids):
+    """A busy day: 60 finished jobs over the last 30 h, 2 more running jobs
+    (one on 2 GPUs) and 60 queued jobs of 4 users. Deterministic."""
+    import random
+    rnd = random.Random(7)
+    users = [(5001, "bob"), (5002, "carol"), (5003, "dave"), (None, None)]
+    names = ["train", "eval", "sweep", "finetune", "ablation", "bench", "distill", "probe"]
+    end = {g: now - 30 * 3600 for g in range(4)}
+    for k in range(60):
+        g = k % 4
+        a = end[g] + rnd.uniform(0, 1.2) * 3600
+        b = a + rnd.uniform(0.3, 2.5) * 3600
+        if b > now - 0.2 * 3600:
+            continue
+        end[g] = b if k % 3 else a + 0.3 * 3600  # overlaps: sub-lanes on a shared GPU
+        state = "FAILED" if k % 11 == 5 else "DONE"
+        jid = api.submit(["true"], name=f"{rnd.choice(names)} --seed {k}",
+                         mem=f"{rnd.choice([8, 16, 24, 40])}G", cores=4, **W)["id"]
+        peak = rnd.randint(6000, 40000)
+        uid, user = users[k % 4]
+        db.execute("UPDATE jobs SET state=?, start_ts=?, end_ts=?, gpus=?, cpus=?, peak_mb=?, "
+                   "exit_code=?, reason=?, uid=COALESCE(?, uid), user=COALESCE(?, user) WHERE id=?",
+                   (state, a, b, str(g), "64,66,68,70", peak, 0 if state == "DONE" else 1,
+                    None if state == "DONE" else "exit 1", uid, user, jid))
+    more = [("llm-eval --shard 1", "24G", "90m", 4, "3", 1),
+            ("pretrain --2gpu", "20G", "4h", 8, "1,2", 2)]
+    for name, mem, est, cores, g, n in more:
+        jid = api.submit(["sleep", "36000"], name=name, mem=mem, est=est, cores=cores, gpus=n,
+                         gpu_ids=g, **W)["id"]
+        s.tick()
+        r = db.execute("SELECT * FROM jobs WHERE id=?", (jid,)).fetchone()
+        if r["pid"]:
+            db.execute("UPDATE jobs SET start_ts=? WHERE id=?", (now - 0.7 * 3600, jid))
+            for gg in g.split(","):
+                smi["apps"].append({"gpu": int(gg), "pid": r["pid"], "mem": 15000})
+            pids.append(r["pgid"])
+    save()
+    for k in range(60):
+        uid, user = users[(k * 7) % 4]
+        jid = api.submit(["python", f"{names[k % 8]}.py"], name=f"{names[k % 8]} --cfg {k:02d}",
+                         mem=f"{rnd.choice([6, 12, 20, 30, 45])}G",
+                         est=f"{rnd.choice([20, 40, 60, 90, 150])}m", cores=rnd.choice([2, 4, 8]),
+                         hold=k % 17 == 3, **W)["id"]
+        if uid:
+            db.execute("UPDATE jobs SET uid=?, user=? WHERE id=?", (uid, user, jid))
 
 
 if __name__ == "__main__":

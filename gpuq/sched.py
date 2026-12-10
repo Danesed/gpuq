@@ -728,12 +728,20 @@ def trim_rows(db, uid, n):
 SERVICE_S = 10 * 365 * 86400  # "no end" for the forecast of a server
 
 
-def duration(db, j):
-    """Return (seconds, is_estimate) for a job."""
+def duration(db, j, src=False):
+    """Return (seconds, is_estimate) for a job. With src=True, also where the
+    number comes from: "service", "given" (--est), "history" (the median of
+    past runs) or "default" (GPUQ_DEFAULT_EST: nothing is known)."""
+    d, where = _duration(db, j)
+    est = where in ("history", "default")
+    return (d, est, where) if src else (d, est)
+
+
+def _duration(db, j):
     if j.get("service"):
-        return SERVICE_S, False  # a server runs until it is stopped
+        return SERVICE_S, "service"  # a server runs until it is stopped
     if j["est_s"]:
-        return j["est_s"], False
+        return j["est_s"], "given"
     # Only this user's own runs (like the memory and core learning).
     past = [r[0] - r[1] for r in db.execute(
         "SELECT end_ts, start_ts FROM jobs WHERE state='DONE' AND key=? AND uid=? AND "
@@ -745,8 +753,8 @@ def duration(db, j):
             "AND service=0 AND start_ts IS NOT NULL ORDER BY id DESC LIMIT 5",
             (prefix + "%", j["uid"]))]
     if past:
-        return statistics.median(past), True
-    return env_float("GPUQ_DEFAULT_EST", 3600), True
+        return statistics.median(past), "history"
+    return env_float("GPUQ_DEFAULT_EST", 3600), "default"
 
 
 # ---------------------------------------------------------------- process control

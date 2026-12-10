@@ -16,7 +16,7 @@
   <span class="spacer"></span>
   <input id="search" placeholder="Search jobs…" title="Filter the job table and the Gantt by id, name, user or state" size="18">
   <label class="chip act" title="Show only your own jobs"><input type="checkbox" id="mine"> my jobs</label>
-  <select id="colorby" title="Colour the bars by state or by user"><option value="state">colour: state</option><option value="user">colour: user</option></select>
+  <select id="colorby" title="Colour the bars by state or by user"><option value="user">colour: user</option><option value="state">colour: state</option></select>
   <button id="theme" title="Switch light / dark">◐</button>
   <button id="settingsbtn" class="act" title="Shared settings: allowed GPUs and CPU core pool">⚙ Settings</button>
   <button id="tourbtn" class="act" title="Show the 4-step tour again">?</button>
@@ -24,12 +24,10 @@
 <main>
   <section id="gpusec"><h2>GPUs <span class="small" id="coresum"></span></h2><div id="cards"></div></section>
   <section id="ganttsec"><h2>Timeline
-    <span class="act">
-      <button data-win="6,18" title="6 h back, 18 h ahead">-6h/+18h</button>
-      <button data-win="24,24" title="1 day back, 1 day ahead">±24h</button>
-      <button data-win="fit" title="Fit all bars">fit</button>
-    </span>
-    <span class="legend" id="legend"></span></h2>
+    <span class="seg" title="Window around now">
+      <button data-win="1h" title="15 min back, 45 min ahead">1h</button><button data-win="6h" title="1.5 h back, 4.5 h ahead">6h</button><button data-win="24h" title="6 h back, 18 h ahead">24h</button><button data-win="3d" title="1 day back, 2 days ahead">3d</button><button data-win="fit" title="Fit all bars">fit</button></span>
+    <span class="hint">drag to pan · ctrl + wheel to zoom · double-click: 24h</span></h2>
+    <div class="legend" id="legend"></div>
     <div id="ganttwrap"><svg id="gantt" width="100%" height="120"></svg></div></section>
   <section id="jobsec"><h2>Jobs <span class="small">drag ⠿ to reorder your queued jobs (same priority) · click a row for details</span></h2>
     <div class="scrollx"><table id="jobs"><thead><tr>

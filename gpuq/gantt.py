@@ -3,6 +3,7 @@
 The forecast replays the daemon's own policy (sched.choose and sched.Pool)
 on the current state, with each job's declared or estimated duration.
 """
+import os
 import shutil
 import sys
 import time
@@ -42,13 +43,15 @@ def forecast(db, gpus, now=None, topo=None):
         bar(j, j["state"].lower(), j["start_ts"], j["end_ts"] or now, ints(j["gpus"]),
             j["cpus"], False, False)
     for j in running:
-        d, est = sched.duration(db, j)
+        d, est, src = sched.duration(db, j, src=True)
         end = j["start_ts"] + d if j["start_ts"] else now + d
         over = end <= now
         end = max(end, now + 60)
         b = bar(j, "running" if j["state"] == "RUNNING" else "starting",
                 j["start_ts"] or now, end, ints(j["gpus"]), j["cpus"],
                 est or over, True, "over estimate" if over else None)
+        # where the end comes from: given, history, default or over (both: unknown)
+        b["end_src"] = "over" if over else src
         held = max([j["mem_mb"]] + list((j["used"] or {}).values()))
         active.append([end, j, ints(j["gpus"]), store.parse_cpus(j["cpus"] or ""), held])
         sim_end[j["id"]] = end
@@ -72,8 +75,8 @@ def forecast(db, gpus, now=None, topo=None):
     for _ in range(100000):
         picks, reasons = sched.choose(queue, pool, allowed, dep, t, None, barriers)
         for j, g, c in picks:
-            d, est = sched.duration(db, j)
-            bar(j, "queued", t, t + d, g, ",".join(map(str, sorted(c))), est, True)
+            d, est, src = sched.duration(db, j, src=True)
+            bar(j, "queued", t, t + d, g, ",".join(map(str, sorted(c))), est, True)["end_src"] = src
             sim_end[j["id"]] = t + d
             active.append([t + d, j, g, c, j["mem_mb"]])
             queue.remove(j)
@@ -166,79 +169,586 @@ def info(b):
 
 
 # ---------------------------------------------------------------- terminal
+#
+# A grid of cells (char, style); one style change per run when printed. Colour
+# is truecolor (COLORTERM=truecolor or 24bit) or the xterm 256 palette; plain
+# text (no escape at all) for NO_COLOR, TERM=dumb, a pipe, or --color never.
+# Each user has one colour (you: always the first, blue); the state is the
+# shape: running = solid up to now, then its forecast rest (darker) or, when
+# its end is unknown, a fade and "ends ?"; queued = dashed; finished = a thin
+# faint line; failed = red.
 
-CHARS = {"done": "█", "failed": "█", "cancelled": "█", "running": "▓", "starting": "▓",
-         "queued": "▒"}
-COLORS = {"done": "32", "failed": "31", "cancelled": "90", "running": "34", "starting": "34",
-          "queued": "36", "held": "33", "trigger": "35", "blocked": "90"}
+WINDOWS = {"1h": (900, 2700), "6h": (5400, 16200), "24h": (21600, 64800),
+           "3d": (86400, 172800)}  # seconds before and after now
+PALETTE = [(94, 158, 255), (255, 159, 10), (48, 209, 88), (191, 90, 242),
+           (255, 214, 10), (100, 210, 255), (255, 85, 130), (190, 150, 110)]
+RED, GREY, NOWC, INK = (255, 69, 58), (142, 142, 147), (255, 69, 58), (18, 18, 22)
+STATE_RGB = {"running": (48, 209, 88), "starting": (48, 209, 88), "queued": (100, 210, 255),
+             "held": (255, 214, 10), "trigger": (191, 90, 242), "blocked": GREY,
+             "done": GREY, "failed": RED, "cancelled": GREY}
+LIVE = ("running", "starting")
+SPARK = " ▁▂▃▄▅▆▇█"
+WAIT_GLYPH = {"held": "‖", "trigger": "◇"}
+
+
+def color_mode(color=None):
+    """None (plain), "256" or "true". color: True, False or None (auto)."""
+    if color is False:
+        return None
+    if color is None and (os.environ.get("NO_COLOR") or os.environ.get("TERM") == "dumb"
+                          or not sys.stdout.isatty()):
+        return None
+    ct = os.environ.get("COLORTERM", "").lower()
+    return "true" if ct in ("truecolor", "24bit") else "256"
+
+
+def _x256(rgb):
+    r, g, b = (round(c / 255 * 5) for c in rgb)
+    return 16 + 36 * r + 6 * g + b
+
+
+def _sgr(st, mode):
+    """Style (fg, bg, bold, dim) -> escape sequence."""
+    fg, bg, bold, dim = st
+    codes = ["0"] + (["1"] if bold else []) + (["2"] if dim else [])
+    for base, rgb in ((38, fg), (48, bg)):
+        if rgb:
+            codes.append(f"{base};2;{rgb[0]};{rgb[1]};{rgb[2]}" if mode == "true"
+                         else f"{base};5;{_x256(rgb)}")
+    return "\x1b[" + ";".join(codes) + "m"
+
+
+def S(fg=None, bg=None, bold=False, dim=False):
+    return (fg, bg, bold, dim)
+
+
+PLAIN = S()
+
+
+class Grid:
+    """Lines of cells; each cell is [char, style]."""
+
+    def __init__(self, width):
+        self.w, self.lines = width, []
+
+    def line(self):
+        ln = [[" ", PLAIN] for _ in range(self.w)]
+        self.lines.append(ln)
+        return ln
+
+    def text(self, ln, x, text, st=PLAIN):
+        for i, ch in enumerate(text):
+            if 0 <= x + i < self.w:
+                ln[x + i] = [ch, st]
+        return x + len(text)
+
+    def render(self, mode):
+        out = []
+        for ln in self.lines:
+            while ln and ln[-1][0] == " " and ln[-1][1][1] is None:
+                ln = ln[:-1]
+            if not mode:
+                out.append("".join(c for c, _ in ln))
+                continue
+            parts, cur = [], PLAIN
+            for ch, st in ln:
+                if st != cur:
+                    parts.append(_sgr(st, mode))
+                    cur = st
+                parts.append(ch)
+            out.append("".join(parts) + ("\x1b[0m" if cur != PLAIN else ""))
+        return "\n".join(out)
+
+
+def shade(rgb, f):
+    return tuple(min(255, int(c * f)) for c in rgb)
+
+
+def user_colors(users, me):
+    """You: the first colour; the others in name order (distinct up to 8 users)."""
+    out = {me: PALETTE[0]} if me else {}
+    k = 1
+    for u in sorted(set(users)):
+        if u not in out:
+            out[u] = PALETTE[k % len(PALETTE)] if len(out) < len(PALETTE) else \
+                PALETTE[1 + sum(map(ord, u)) % (len(PALETTE) - 1)]
+            k += 1
+    return out
+
+
+def hm(t, now=None):
+    """HH:MM, with the weekday when t is not on the day of now."""
+    lt = time.localtime(t)
+    if now is not None and time.localtime(now)[:3] != lt[:3]:
+        return time.strftime("%a %H:%M", lt)
+    return time.strftime("%H:%M", lt)
+
+
+def dur(s):
+    s = int(max(0, s)) // 60
+    if s < 60:
+        return f"{s}m"
+    if s < 1440:
+        return f"{s // 60}h{s % 60:02d}m"
+    return f"{s // 1440}d{s % 1440 // 60:02d}h"
+
+
+def mid_cut(s, n):
+    """At most n chars; the cut is in the middle, so a run's tail (its
+    variant: _cfg3.4, --seed 7) stays visible."""
+    if len(s) <= n:
+        return s
+    if n <= 1:
+        return "…"[:n]
+    tail = (n - 1) * 2 // 5
+    return s[:n - 1 - tail] + "…" + (s[-tail:] if tail else "")
+
+
+def end_info(b):
+    """How the end of a bar is known: (kind, ts). kind: known, estimate,
+    unknown (a running job past its estimate, or with no estimate at all),
+    service or done."""
+    if b.get("service") and b["state"] in LIVE + ("queued",):
+        return "service", None
+    if b["state"] not in LIVE + ("queued",):
+        return "done", b["end"]
+    src = b.get("end_src")
+    if b["state"] in LIVE and (src in ("over", "default") or b.get("reason") == "over estimate"):
+        return "unknown", None
+    if src in ("history", "default") or (src is None and b["est"]):
+        return "estimate", b["end"]
+    return "known", b["end"]
+
+
+def bar_label(b, now, room, me):
+    """The fullest label that fits in room chars. Kept in this order of
+    importance: #id, the name (cut in the middle, at least 6 chars), the end
+    or start, the run time, the user."""
+    kind, end = end_info(b)
+    st, ident = b["state"], f"#{b['id']}"
+    if st == "failed":
+        ident = "✕" + ident
+    if b["mode"] == "reserved" and st in LIVE + ("queued",):
+        ident = "▣" + ident
+    if st in LIVE:
+        when = {"unknown": "ends ?", "service": "service", "estimate": f"ends ~{hm(end, now)}",
+                "known": f"ends {hm(end, now)}"}[kind]
+        extra = [when, dur(now - b["start"])]
+    elif st == "queued":
+        extra = [f"at {hm(b['start'], now)}", ("~" if kind == "estimate" else "") + dur(b["end"] - b["start"])]
+    elif st == "failed":
+        extra = [(b["reason"] or "failed")[:24]]
+    elif st == "cancelled":
+        extra = ["cancelled"]
+    else:
+        extra = [dur(b["end"] - b["start"])]
+    user = [] if b["user"] == me else [b["user"]]
+    name = clean_name(b["name"])
+    for keep in (extra + user, extra[:2], extra[:1], []):
+        tail = "".join(" · " + x for x in keep)
+        left = room - len(ident) - 1 - len(tail)
+        if left >= min(6, len(name)):
+            return f"{ident} {mid_cut(name, left)}{tail}"
+    return ident if len(ident) <= room else ""
+
+
+def clean_name(name):
+    return store.clean(name).strip()
+
+
+def ticks(t0, t1, cols, min_gap=9):
+    steps = [300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200, 86400]
+    span = max(t1 - t0, 1)
+    step = next((s for s in steps if s / span * cols >= min_gap), 86400)
+    off = time.localtime(t0).tm_gmtoff
+    t = ((int(t0) + off) // step + 1) * step - off
+    out = []
+    while t <= t1:
+        out.append(t)
+        t += step
+    return out
 
 
 def render_text(bars, foreign, gpu_list, now, since=None, until=None, color=None,
-                width=None, table=True):
-    color = sys.stdout.isatty() if color is None else color
-    width = width or shutil.get_terminal_size((120, 40)).columns
-    paint = (lambda s, c: f"\x1b[{c}m{s}\x1b[0m") if color else (lambda s, c: s)
-    lab_w, t0, t1 = 12, *window(bars, now, since, until)
-    w = max(20, width - lab_w - 1)
-    col = lambda t: int((min(max(t, t0), t1) - t0) / (t1 - t0) * (w - 1))  # noqa
-    ncol = col(now)
-    fmt = lambda t: time.strftime("%H:%M" if t1 - t0 < 20 * 3600 else "%a %H:%M",  # noqa
-                                  time.localtime(t))
-    out = [f"gpuq gantt   now {time.strftime('%Y-%m-%d %H:%M')}   "
-           f"{time.strftime('%m-%d %H:%M', time.localtime(t0))} -> "
-           f"{time.strftime('%m-%d %H:%M', time.localtime(t1))}",
-           "legend: █ done (red=failed)  ▓ running  ▒ queued (forecast)  ░ estimated duration"
-           "  ▚ reserved GPU  ┃ now   WAIT lane: H=held T=trigger B=blocked"]
-    axis = [" "] * w
-    for k in range(0, w - 5, 14):
-        for i, ch in enumerate(fmt(t0 + k / (w - 1) * (t1 - t0))):
-            axis[k + i] = ch
-    out.append(" " * lab_w + " " + "".join(axis))
-    for lane, rows in layout(bars, gpu_list + [WAIT_LANE]):
-        if lane == WAIT_LANE:
-            label = "WAIT"
-        else:
-            fm = sum(m for _, m in foreign.get(lane, []))
-            label = f"GPU {lane}" + (f" f{fm // 1024}G" if fm else "")
-        for i, row in enumerate(rows):
-            cells = [(" ", None)] * w
-            for b in row:
-                if b["start"] is None:
-                    tag = {"held": "H", "trigger": "T"}.get(b["state"], "B")
-                    text = store.clean(f"{tag} #{b['id']} {b['name']}  ({b['reason'] or ''})")
-                    for k, ch in enumerate(text[:w]):
-                        cells[k] = (ch, COLORS[b["state"]])
-                    continue
-                a, z = col(b["start"]), max(col(b["end"]), col(b["start"]) + 1)
-                ch = "▚" if b["mode"] == "reserved" else CHARS[b["state"]]
-                if b["est"] and b["state"] in ("queued", "running"):
-                    ch = "░"
-                for k in range(a, min(z, w)):
-                    cells[k] = (ch, COLORS[b["state"]])
-                text = store.clean(f"#{b['id']} {b['name']}"
-                                   + (" (service)" if b.get("service") else ""))[: max(0, z - a - 1)]
-                for k, c in enumerate(text):
-                    cells[a + 1 + k] = (c, COLORS[b["state"]])
-            if 0 <= ncol < w and cells[ncol][0] == " ":
-                cells[ncol] = ("┃", "1;97")
-            line = "".join(paint(c, k) if k else c for c, k in cells)
-            out.append(f"{label if i == 0 else '':<{lab_w}} {line}")
-    rows = [info(b) for b in sorted(bars, key=lambda b: b["id"])]
-    if not table:
-        return "\n".join(out[2:])
-    if rows:
-        heads = [k for k, _ in rows[0]]
-        cells = [[store.clean(v) for _, v in r] for r in rows]
-        wid = [max(len(h), *(len(c[i]) for c in cells)) for i, h in enumerate(heads)]
-        wid[-1] = min(wid[-1], 40)
-        out.append("")
-        out.append("  ".join(h.upper().ljust(wid[i]) for i, h in enumerate(heads)))
-        for c in cells:
-            out.append("  ".join(v[:wid[i]].ljust(wid[i]) for i, v in enumerate(c)))
-        out.append("* = forecast   ~ = estimated duration (no --est given)")
+                width=None, table=True, cards=None, cores=None, me=None, all_rows=False,
+                height=None):
+    """The timeline for a terminal. Default window: 6 h back, 18 h ahead.
+    cards (the snapshot's GPU cards) add the memory strip and the GPU header;
+    cores (the snapshot's core counts) add the CPU lane."""
+    mode = color_mode(color)
+    width = max(60, width or shutil.get_terminal_size((120, 40)).columns)
+    t0 = since if since is not None else now - WINDOWS["24h"][0]
+    t1 = until if until is not None else now + WINDOWS["24h"][1]
+    t1 = max(t1, t0 + 60)
+    lab = 16 if width >= 100 else 12
+    cw = width - lab - 1  # chart columns
+    col = lambda t: int((t - t0) / (t1 - t0) * cw)  # noqa: E731
+    ncol = col(now) if t0 <= now <= t1 else None
+    colors = user_colors([b["user"] for b in bars], me)
+    ucol = lambda u: colors.get(u, GREY) if mode else None  # noqa: E731
+    by_gpu = {c["index"]: c for c in cards or []}
+    g = Grid(width)
+    X0 = lab + 1
+
+    # title and legend
+    nrun = sum(b["state"] in LIVE for b in bars)
+    nq = sum(b["state"] == "queued" for b in bars)
+    nwait = sum(b["start"] is None for b in bars)
+    ln = g.line()
+    x = g.text(ln, 0, "gpuq gantt", S(bold=True))
+    x = g.text(ln, x, f"  {time.strftime('%a %d %b %H:%M', time.localtime(now))}"
+                      f"  ·  {hm(t0, now)} → {hm(t1, now)}", S(fg=GREY if mode else None))
+    right = [(f"● {nrun} running", STATE_RGB["running"]), (f"◌ {nq} queued", STATE_RGB["queued"]),
+             (f"‖ {nwait} waiting", STATE_RGB["held"])]
+    rtext = "   ".join(t for t, _ in right)
+    x = max(x + 3, width - len(rtext))
+    for t, c in right:
+        x = g.text(ln, x, t, S(fg=c if mode else None, bold=True)) + 3
+    ln = g.line()
+    x = 0
+    for u in sorted(colors, key=lambda u: (u != me, u)):
+        x = g.text(ln, x, "● ", S(fg=ucol(u)))
+        x = g.text(ln, x, u + (" (you)" if u == me else "") + "  ", S(bold=u == me))
+    keys = [("██", "running"), ("▓▓", "forecast rest"), ("▓▒░", "end unknown"), ("╌╌", "queued"),
+            ("──", "finished"), ("✕", "failed"), ("▣", "reserved"), ("▁▄█", "GPU memory"),
+            ("·", "idle"), ("┃", "now")]
+    x += 1
+    for glyph, word in keys:
+        if x + len(glyph) + len(word) + 3 > width:
+            break
+        x = g.text(ln, x, glyph, S(fg=(NOWC if glyph == "┃" else PALETTE[0]) if mode else None))
+        x = g.text(ln, x, " " + word + "  ", S(fg=GREY if mode else None))
+
+    # time axis: labels, then a ruler with the now mark
+    ln, rule = g.line(), g.line()
+    g.text(ln, 0, time.strftime("%a %d %b", time.localtime(t0)), S(bold=True))
+    for k in range(cw):
+        rule[X0 + k] = ["─", S(fg=GREY if mode else None, dim=bool(mode))]
+    for t in ticks(t0, t1, cw):
+        c = col(t)
+        lt = time.localtime(t)
+        day = lt.tm_hour == 0 and lt.tm_min == 0
+        text = time.strftime("%a %d" if day else "%H:%M", lt)
+        if ncol is not None and -12 < c - ncol < 11:  # room for "now HH:MM"
+            continue
+        if X0 + c + len(text) <= width:
+            g.text(ln, X0 + c, text, S(bold=day))
+            rule[X0 + c] = ["┬", S(fg=GREY if mode else None, bold=day)]
+    if ncol is not None:
+        now_t = "now " + hm(now)
+        g.text(ln, max(X0, min(X0 + ncol - 2, width - len(now_t))), now_t,
+               S(fg=NOWC if mode else None, bold=True))
+        rule[X0 + ncol] = ["▼", S(fg=NOWC if mode else None, bold=True)]
+
+    def lane_rows(lane_bars):
+        """Sub-rows with no overlap of bars or labels: each bar reserves at
+        least its id plus one blank, and a running bar with an unknown end
+        its fade. Then each label may use the room up to the next bar."""
+        items = []
+        for b in lane_bars:
+            kind, _ = end_info(b)
+            a = max(0, col(b["start"]))
+            ends = now if kind == "unknown" else (t1 if kind == "service" else b["end"])
+            z = max(a + 1, min(cw, col(ends)))
+            if kind == "unknown" and ncol is not None:
+                z = max(z, min(cw, ncol + 3))
+            items.append([b, a, z, max(z, a + len(str(b["id"])) + 2) + 1, kind])
+        rows = []
+        for it in sorted(items, key=lambda i: (i[1], i[0]["id"])):
+            for r in rows:
+                if r[-1][3] <= it[1]:
+                    r.append(it)
+                    break
+            else:
+                rows.append([it])
+        return rows
+
+    def draw_bar(ln, it, room):
+        b, a, z, _, kind = it
+        st, u = b["state"], ucol(b["user"])
+        mine = b["user"] == me
+        nc = ncol if ncol is not None else (cw if now > t1 else -1)
+        cells = []  # (char, style) for columns a..z-1
+        for k in range(a, z):
+            if st in LIVE:
+                if k < nc:
+                    cells.append(("█" if not mode else " ", S(fg=INK, bg=u, bold=True)))
+                elif kind == "unknown":
+                    cells.append(("▓▒░"[min(2, k - nc)], S(fg=u)))
+                else:
+                    ch = "▓" if not mode else " "
+                    cells.append((ch, S(fg=(235, 235, 240), bg=shade(u, .42)) if mode else PLAIN))
+            elif st == "queued":
+                cells.append(("╌", S(fg=shade(u, .75), bg=shade(u, .24)) if mode else PLAIN))
+            elif st == "failed":
+                cells.append(("─", S(fg=RED, bg=shade(RED, .2)) if mode else PLAIN))
+            else:
+                c0 = u if st == "done" else GREY
+                cells.append(("─", S(fg=shade(c0, .6), bg=shade(c0, .16)) if mode else PLAIN))
+        # plain text: the first cell keeps the state glyph, the label follows
+        lead = 0 if mode or st == "failed" else 1
+        label = store.clean(bar_label(b, now, room - lead, me))
+        if lead:
+            label = {"queued": "╌", "done": "─", "cancelled": "─"}.get(st, "█") + label
+        if kind == "unknown":  # the fade goes after the label, so both show
+            f0 = max(nc, a + len(label))
+            cells = [c for c in cells if c[0] not in "▓▒░"]
+            cells += [(" ", PLAIN)] * max(0, f0 - a - len(cells))
+            cells += [("▓▒░"[i], S(fg=u)) for i in range(max(0, min(3, a + room - f0)))]
+        for k, c in enumerate(cells):
+            if a + k < cw:
+                ln[X0 + a + k] = list(c)
+        for i, ch in enumerate(label):
+            k = a + i
+            if k >= cw:
+                break
+            if k < z:
+                base = cells[k - a][1]
+                if st in LIVE and base[0] == " " and base[1] is None:  # past the bar
+                    stl = S(fg=u, bold=True)
+                elif st in LIVE and base[1] is not None:
+                    stl = base if k < nc else S(fg=(245, 245, 250), bg=base[1], bold=mine)
+                elif st in LIVE:  # on the fade: text in the user's colour
+                    stl = S(fg=u, bold=True)
+                elif st == "queued":
+                    stl = S(fg=u, bg=base[1], bold=mine)
+                elif st == "failed":
+                    stl = S(fg=RED if mode else None, bg=base[1], bold=True)
+                else:
+                    stl = S(fg=(200, 200, 205) if mode else None, bg=base[1])
+            else:  # the part of a label past its bar: quieter than the bar
+                c0 = RED if st == "failed" else (u if st != "cancelled" else GREY)
+                stl = S(fg=shade(c0, .8) if mode else None,
+                        dim=st in ("done", "cancelled") and bool(mode))
+            ln[X0 + k] = [ch, stl]
+
+    def spark(ln, lane_bars, amount, cap):
+        """One row: per column, the sum of amount(b) of the bars active then,
+        against cap; coloured by the user who holds the most. '·' = idle."""
+        cols = []
+        for k in range(cw):
+            tc = t0 + (k + .5) / cw * (t1 - t0)
+            # a job with an unknown end still holds its memory: never "idle"
+            act = [b for b in lane_bars if b["start"] <= tc < (
+                t1 + 1 if end_info(b)[0] in ("unknown", "service") else b["end"])]
+            tot = sum(amount(b) for b in act)
+            top = max(act, key=amount)["user"] if act else None
+            cols.append((tot, top, tc))
+        k = 0
+        while k < cw:
+            tot, top, tc = cols[k]
+            if tot <= 0:
+                j = k
+                while j < cw and cols[j][0] <= 0:
+                    j += 1
+                for q in range(k, j):
+                    ln[X0 + q] = ["·", S(fg=GREY if mode else None, dim=bool(mode))]
+                span_s = (j - k) / cw * (t1 - t0)
+                text = (f" idle {dur(span_s)} " if j < cw or k == 0 else
+                        f" idle from {hm(cols[k][2] - (t1 - t0) / cw / 2, now)} ")
+                if k == 0 and j == cw:
+                    text = " idle "
+                if j - k >= len(text) + 2 and span_s >= 900:
+                    g.text(ln, X0 + k + (j - k - len(text)) // 2, text, S(fg=GREY if mode else None))
+                k = j
+                continue
+            lvl = max(1, min(8, int(round(tot / max(cap, 1) * 8))))
+            ln[X0 + k] = [SPARK[lvl], S(fg=ucol(top), dim=bool(mode) and tc > now)]
+            k += 1
+
+    def now_column(lines):
+        if ncol is None:
+            return
+        for ln in lines:
+            ch, st = ln[X0 + ncol]
+            if (ch == " " and st == PLAIN) or ch == "·":  # never inside a label
+                ln[X0 + ncol] = ["┃", S(fg=NOWC if mode else None, bold=True)]
+
+    # GPU lanes (a blank line before each)
+    placed = [b for b in bars if b["start"] is not None and b["start"] < t1 and
+              (b["end"] if end_info(b)[0] not in ("unknown", "service") else now) >= t0 - 1]
+    for lane in gpu_list:
+        mine_b = [b for b in placed if lane in b["gpus"]]
+        rows = lane_rows(mine_b)
+        c = by_gpu.get(lane)
+        fm = sum(m for _, m in foreign.get(lane, []))
+        head = [(f"GPU {lane}", S(bold=True))]
+        if c:
+            used, tot = c["total"] - c["free"], max(1, c["total"])
+            n = 6
+            fill = int(round(used / tot * n))
+            head[0] = (f"GPU {lane}".ljust(lab - 5) + f"{c.get('util', 0):>3}%", S(bold=True))
+            head.append(("▰" * fill + "▱" * (n - fill) + f" {used / 1024:.0f}/{tot / 1024:.0f}G",
+                         S(fg=PALETTE[0] if mode else None)))
+        if fm:
+            head.append((f"+{fm / 1024:.0f}G foreign", S(fg=RED if mode else None)))
+        g.line()
+        lines = []
+        if c:
+            sl = g.line()
+            spark(sl, mine_b, lambda b, c=c: c["total"] if b["mode"] == "reserved" and not b["mem_mb"]
+                  else (b["mem_mb"] or 0), c["total"])
+            lines.append(sl)
+        for r in rows:
+            ln = g.line()
+            for i, it in enumerate(r):
+                nxt = r[i + 1][1] if i + 1 < len(r) else cw
+                draw_bar(ln, it, max(it[2] - it[1], nxt - it[1] - 1))
+            lines.append(ln)
+        while len(lines) < len(head):
+            lines.append(g.line())
+        for ln, (t, st) in zip(lines, head):
+            g.text(ln, 0, t[:lab], st)
+        now_column(lines)
+
+    # CPU core pool
+    if cores and cores.get("pool"):
+        g.line()
+        ln = g.line()
+        g.text(ln, 0, f"CPU {cores['used']}/{cores['pool']}"[:lab], S(bold=True))
+        seen, uniq = set(), []
+        for b in placed:
+            if b["id"] not in seen:
+                seen.add(b["id"])
+                uniq.append(b)
+        spark(ln, uniq, lambda b: len([c for c in str(b["cpus"] or "").split(",") if c]),
+              cores["pool"])
+        now_column([ln])
+
+    # jobs with no forecast: one compact flow, at most 3 lines
+    waiting = [b for b in bars if b["start"] is None]
+    if waiting:
+        g.line()
+        lines, x, ln = 0, cw, None
+        shown = 0
+        for b in waiting:
+            glyph = WAIT_GLYPH.get(b["state"], "⋯")
+            why = store.clean(b["reason"] or b["state"])
+            text = f"#{b['id']} {mid_cut(clean_name(b['name']), 24)}" + \
+                ("" if b["user"] == me else f" · {b['user']}") + f" ({why})"
+            text = text[:cw - 3]
+            if x + len(text) + 4 > cw:
+                if lines == 3:
+                    break
+                ln, x, lines = g.line(), 0, lines + 1
+                if lines == 1:
+                    g.text(ln, 0, f"WAIT {len(waiting)}", S(bold=True))
+            g.text(ln, X0 + x, glyph, S(fg=STATE_RGB.get(b["state"], GREY) if mode else None,
+                                        bold=True))
+            x = g.text(ln, X0 + x + 2, text, S(fg=ucol(b["user"]))) - X0 + 3
+            shown += 1
+        if shown < len(waiting):
+            g.text(ln, max(X0, width - 12), f"… +{len(waiting) - shown} more",
+                   S(fg=GREY if mode else None))
+
+    if table:
+        g.line()
+        job_table(g, bars, now, t0, mode, ucol, me, all_rows)
+        if not bars:
+            g.text(g.line(), 0, "(no jobs)")
+    text = g.render(mode)
+    if height:
+        text = "\n".join(text.split("\n")[:height])
+    return text
+
+
+def job_table(g, bars, now, t0, mode, ucol, me, all_rows):
+    """Running, queued and waiting jobs, then the last 5 finished in the
+    window (all of them with all_rows). Columns shrink to the width."""
+    seen, rows = set(), []
+    for b in bars:
+        if b["id"] not in seen:
+            seen.add(b["id"])
+            rows.append(b)
+    order = {"running": 0, "starting": 0, "queued": 1, "held": 2, "trigger": 2, "blocked": 2}
+    live = sorted((b for b in rows if b["state"] in order),
+                  key=lambda b: (order[b["state"]], b["start"] or 0, b["id"]))
+    done = sorted((b for b in rows if b["state"] not in order and (all_rows or b["end"] >= t0)),
+                  key=lambda b: -b["end"])
+    hidden = 0 if all_rows else max(0, len(done) - 5)
+    done = done if all_rows else done[:5]
+    if not all_rows:  # all running jobs; the next 8 queued and 4 waiting
+        cap = {"queued": 8, "held": 4, "trigger": 4, "blocked": 4}
+        seen_n, kept = {}, []
+        for b in live:
+            grp = "wait" if b["state"] in ("held", "trigger", "blocked") else b["state"]
+            seen_n[grp] = seen_n.get(grp, 0) + 1
+            if seen_n[grp] <= cap.get(b["state"], 10 ** 9):
+                kept.append(b)
+        more = len(live) - len(kept)
+        live = kept
     else:
-        out.append("(no jobs)")
-    return "\n".join(out)
+        more = 0
+
+    def cells(b):
+        kind, end = end_info(b)
+        used = b.get("used") or {}
+        mem = store.fmt_mem(b["mem_mb"]) if b["mem_mb"] else ("GPU" if b["mode"] == "reserved" else "-")
+        if used:
+            mem = f"{max(used.values()) / 1024:.1f}/" + mem
+        st = b["state"]
+        start = "-" if b["start"] is None else ("~" if st == "queued" else "") + hm(b["start"], now)
+        if st in LIVE:
+            tm = dur(now - b["start"])
+            endt = {"unknown": "?", "service": "service", "estimate": "~" + hm(end, now),
+                    "known": hm(end, now)}[kind]
+            if kind in ("known", "estimate"):
+                endt += f" ({dur(end - now)})"
+        elif st == "queued":
+            tm = ("~" if kind == "estimate" else "") + dur(b["end"] - b["start"])
+            endt = "~" + hm(b["end"], now)
+        elif b["start"] is None:
+            tm, endt = "-", "-"
+        else:
+            tm, endt = dur(b["end"] - b["start"]), hm(b["end"], now)
+        gp = ",".join(map(str, b["gpus"])) or f"{b['ngpus']}×?"
+        return [str(b["id"]), b["user"], clean_name(b["name"]), st, gp, mem, start, tm, endt,
+                store.clean(b["reason"] or "")]
+
+    heads = ["ID", "USER", "NAME", "STATE", "GPU", "MEM", "START", "TIME", "END", "NOTE"]
+    data = [cells(b) for b in live + done]
+    w = g.w
+    keep = list(range(10))
+    if w < 120:
+        keep.remove(9)  # NOTE
+    if w < 90:
+        keep.remove(6)  # START
+    wid = {i: max([len(heads[i])] + [len(r[i]) for r in data]) for i in keep}
+    wid[1] = min(wid[1] + 2, 12)  # + the coloured dot
+    fixed = sum(wid[i] + 2 for i in keep if i not in (2, 9))
+    rest = w - fixed - 2
+    if 9 in keep:
+        wid[9] = max(4, min(wid[9], rest - min(wid[2], 36)))
+        rest -= wid[9] + 2
+    wid[2] = max(8, min(wid[2], rest))
+    ln = g.line()
+    x = 0
+    for i in keep:
+        x = g.text(ln, x, heads[i].ljust(wid[i]) + "  ", S(fg=GREY if mode else None, bold=True))
+    for b, r in zip(live + done, data):
+        ln = g.line()
+        x = 0
+        faint = b["state"] in ("done", "cancelled")
+        for i in keep:
+            v = mid_cut(r[i], wid[i]) if i == 2 else r[i][:wid[i]]
+            st = S(dim=faint and bool(mode))
+            if i == 1:
+                g.text(ln, x, "●", S(fg=ucol(b["user"])) if mode else PLAIN)
+                v = r[i][:wid[i] - 2]
+                st = S(bold=b["user"] == me, dim=faint and bool(mode))
+                x += 2
+                x = g.text(ln, x, v.ljust(wid[i] - 2) + "  ", st)
+                continue
+            if i == 3 and mode:
+                st = S(fg=STATE_RGB.get(b["state"], GREY), bold=b["state"] in LIVE)
+            if i == 2 and b["user"] == me and not faint:
+                st = S(bold=True)
+            x = g.text(ln, x, v.ljust(wid[i]) + "  ", st)
+    if hidden or more:
+        g.text(g.line(), 0, "… " + " and ".join(
+            x for x in (f"{more} more queued or waiting" if more else "",
+                        f"{hidden} older finished" if hidden else "") if x)
+            + " jobs: gq gantt --all", S(fg=GREY if mode else None))
 
 
 FILL = {"done": "#4caf50", "failed": "#e53935", "cancelled": "#9e9e9e",

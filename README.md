@@ -33,7 +33,7 @@ and keeps its log. You think about experiments, not about queues.
 ![web dashboard](docs/img/ui-light.png)
 
 Contents: [Quick start](#quick-start) · [Recipes](#recipes) · [Views](#views) ·
-[The gpuq prefix](#the-gpuq-prefix) · [How it works](#how-it-works) · [Install](#install-system-mode) · [Private mode](#private-mode-one-user-no-root) ·
+[The gpuq prefix](#the-gpuq-prefix) · [How it works](#how-it-works) · [Install](#install-system-mode) · [Upgrade](#upgrade) · [Private mode](#private-mode-one-user-no-root) ·
 [Footprint](#footprint) · [Reference](#reference) · [Comparison](#comparison) · [Limits](#limits) · [Security](docs/SECURITY.md) ·
 [Italiano](docs/COME_FUNZIONA.md)
 
@@ -218,7 +218,18 @@ connect, and only the token keeps them out.
 
 The page shows one card per GPU (memory used by our jobs, kept for growing jobs, used by
 other processes; utilisation; jobs; foreign processes), the timeline, and the job table
-with search and a "my jobs" filter. Click a job for its details, live log, history and
+with search and a "my jobs" filter.
+
+The timeline has one lane per GPU. On top of each lane, a strip shows the GPU memory over
+time, stacked by job (full height = the GPU's memory; hatched red = memory of processes
+outside gpuq). Below it are the jobs, in sub-lanes when they share the GPU, coloured by user
+(or by state). A running job is solid up to now and pale for the forecast rest; its label
+says when it ends and how far it is. Queued jobs are dashed bars at their forecast start.
+Dashed empty boxes mark idle time on a GPU. The CPU lane shows the cores in use against the
+core pool; the last lane lists the jobs with no forecast (held, waiting for a trigger or a
+failed dependency). The red line is now. Hover a bar for its details (its dependencies
+light up); click it to open the job. Windows: 1h, 6h, 24h, 3d, or fit; drag to pan,
+ctrl + wheel to zoom. Click a job for its details, live log, history and
 actions. Drag a queued job by its handle to reorder it. Other users' jobs are read-only
 (the buttons are grey, and the tooltip says why). Light and dark themes. A short tour
 runs the first time; the `?` button shows it again.
@@ -226,27 +237,61 @@ runs the first time; the `?` button shows it again.
 ![job details](docs/img/ui-detail.png)
 ![dark theme and tour](docs/img/ui-dark-tour.png)
 
-**`gq gantt`** — the timeline in the terminal. Finished and running jobs use real times.
-Queued jobs use a forecast (see [Forecast](#the-forecast)).
+**`gq gantt`** — the timeline in the terminal, in colour (one colour per user; you are blue).
+Finished and running jobs use real times; queued jobs use a forecast (see
+[Forecast](#the-forecast)). The default window is 6 h back and 18 h ahead of now.
 
 ```
-gpuq gantt   now 2026-12-08 16:04   12-08 08:04 -> 12-09 08:04
-legend: █ done (red=failed)  ▓ running  ▒ queued (forecast)  ░ estimated duration  ▚ reserved GPU  ┃ now
-             Tue 08:04     Tue 11:34     Tue 15:04     Tue 18:34     Tue 22:04     Wed 01:34     Wed 05:04
-GPU 0        █#2 train --lr █#4         ▓#6 train --          ▒#15 train --lr 1e-5▒▒▒▒▒▒▒▒▒▒▒▒
-                                          ▓#7┃finetune --model        ▒
-GPU 1                             ▓#8 train --lr 3e-5 --ep▚#14
-GPU 2        █                             ▓#9 swee▒#11 train --epo
-                                           ▓#10 swe
-GPU 3 f20G                     █#5           ┃                     ▒#1
-WAIT         T #17 report  (trigger: file)   ┃
-             H #16 export  (held)            ┃
+gpuq gantt  Thu 10 Dec 13:10  ·  11:40 → 17:40              ● 14 running   ◌ 54 queued   ‖ 6 waiting
+● alice (you)  ● bob  ● carol  ● dave   ██ running  ▓▓ forecast rest  ▓▒░ end unknown  ╌╌ queued
+Thu 10 Dec           12:00         now 13:10     14:00        15:00         16:00         17:00
+                 ────┬───────────────▼───────────┬────────────┬─────────────┬─────────────┬─────────
+
+GPU 0       64%  ···▃▃▃▃▃▃▃▃▃▆▆▆▆▆▆▆▆▆████████████████████████▄▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▇▇▇▇▇▇▇▇▇▇▇▇▇▄▇
+▰▰▰▰▱▱ 56/94G       █#6 train --lr 1e-4 --epochs 50 · ends 14:55 · 1h15m             ╌#88 train … 08
+                            █#7 finetune --model vit-l · ends 17:31 · 39m · bob▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓  ╌
+                                     █#80 train --cfg 00 · ends 13:30 · 0m · bob     ╌#90 sweep… 10
+                                     ┃    ╌#89 eval --cfg 09 · at 13:30 · 1h30m                    ╌
+
+GPU 1       91%  ▅▅▅▅▅▅▅▅▅▅▇▇▇▇▇▇▇▇▇▇█████████████████████▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▅▅██████████████▆
+▰▰▰▰▱▱ 63/94G    █#8 train --lr 3e-5 --epochs 80 · ends 16:37 · 2h33m▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓              ╌
+                           █#79 pretrain --2gpu · ends 16:25 · 45m▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓   ╌▣#14 bench…g)
+                                     █#81 eval --cfg 01 · ends 14:37 · 3m                          ╌
+
+…
+CPU 84/142       ▁▁▁▁▁▁▁▁▁▁▂▂▂▂▃▃▃▃▃▃▃▅▅▅▅▅▅▅▅▅▄▄▄▄▃▃▃▃▃▃▃▃▃▃▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▃▃▃▃▃▃▃▃▃▃▃▃▃▂▂
+
+ID   USER      NAME                        STATE     GPU  MEM         START   TIME   END
+8    ● alice   train --lr 3e-5…-epochs 80  running   1    48.0/60.0G  10:37   2h33m  16:37 (3h26m)
+6    ● alice   train --lr 1e-4…-epochs 50  running   0    32.0/40.0G  11:55   1h15m  14:55 (1h44m)
+78   ● alice   llm-eval --shard 1          running   3    14.6/24.0G  12:25   45m    13:55 (44m)
 ```
 
-A table with every job's id, user, priority, state, mode, GPUs, memory, cores, start, end
-and dependencies follows. Options: `--gpus 2`, `--state running,queued`, `--since 6h`,
-`--until 12h`, `--watch 5`. Other outputs: `--png FILE` / `--pdf FILE` (needs matplotlib)
-and `--html FILE` (one self-contained page with tooltips; `--watch N` keeps it fresh).
+How to read it:
+
+- One lane per GPU. The header gives the GPU's utilisation and memory used / total (and the
+  memory of processes outside gpuq). The first row is the memory over time (`▁` to `█` = 0 to
+  the GPU's size, coloured by the user who holds the most); `·` = no job of ours (idle).
+- One row per job that shares the GPU; labels never overlap (a long name is cut in the
+  middle, so its tail stays visible). A running job is solid (`█`) up to now, then its
+  forecast rest (`▓`). If its end is unknown (no `--est`, no earlier runs, or past its
+  estimate), it fades (`▓▒░`) and says `ends ?`: gpuq never shows a made-up time. `~` marks an
+  end estimated from earlier runs. Queued jobs are dashed (`╌`), with their forecast start
+  (`at 16:25`); finished ones are a thin line (`─`), failed ones red with `✕`.
+- The CPU lane is the cores in use against the core pool; WAIT lists the jobs with no
+  forecast (held `‖`, waiting for a trigger `◇`, blocked).
+- The table below lists the running jobs, the next 8 queued and 4 waiting, and the last 5
+  finished jobs in the window: elapsed time, memory used / asked, end and ETA.
+
+Options: `--window 1h|6h|24h|3d` (around now; default 24h), `--since 6h` / `--until 12h` (or
+ISO times), `--all` (the whole history, and every job in the table), `--gpus 2`,
+`--state running,queued`, `--watch [SEC]` (redraws in place every SEC seconds, default 5, like
+`top`; Ctrl-C ends; one status call per redraw), `--width N` (default: the terminal's),
+`--color auto|always|never` and `--no-color`. Colour is off when `NO_COLOR` is set, when
+`TERM=dumb`, and when the output is not a terminal (a pipe or a file gets plain text).
+Truecolor when `COLORTERM` says so, else the 256-colour palette. Other outputs: `--png FILE` /
+`--pdf FILE` (needs matplotlib) and `--html FILE` (one self-contained page with tooltips;
+`--watch N` keeps it fresh).
 
 ![gantt png](docs/img/gantt.png)
 
@@ -475,11 +520,13 @@ square of the queue); later ones are listed as "not in the forecast".
 ## Install (system mode)
 
 System mode is the recommended setup: one daemon, run by systemd, for all users.
-The admin runs, once:
+The admin runs, once (the source must be in a folder that only root can change, so clone it
+as root):
 
 ```sh
-sudo ./install.sh --dry-run     # shows every step, changes nothing
-sudo ./install.sh
+sudo git clone --depth 1 https://github.com/Danesed/gpuq /root/gpuq-src
+sudo /root/gpuq-src/install.sh --dry-run     # shows every step, changes nothing
+sudo /root/gpuq-src/install.sh
 sudo usermod -aG gpuq alice     # optional: alice may change the shared GPUs and cores
 gq gpus 1,2,3                   # as root or an operator
 gq cores 48-191 --reserve 48-49
@@ -487,6 +534,8 @@ gq cores 48-191 --reserve 48-49
 
 `install.sh` creates the group `gpuq`, copies the code to `/opt/gpuq`, installs
 `/usr/local/bin/gq` and the unit [systemd/gpuq.service](systemd/gpuq.service), and starts it.
+It writes the version and the git commit it installed to `/opt/gpuq/VERSION` (`gq version`
+shows them). Later updates need no copy by hand: see [Upgrade](#upgrade).
 State: `/var/lib/gpuq` (root only). Socket: `/run/gpuq/gpuq.sock`. `uninstall.sh` removes it
 and the private job files (commands, environments); `--purge` also deletes the rest of the
 state. Running jobs are never killed.
@@ -521,6 +570,54 @@ not count), `--max-rows 5000` rows per user, `--max-spec-mb 64` MiB of private j
 folder's file system has less than `GPUQ_MIN_FREE_MB` (1024) MiB free.
 
 Users need nothing else: `gpuq CMD`, or `gq run …`. `gq doctor` shows which mode is active.
+
+## Upgrade
+
+One command, as root, installs the newest version from GitHub:
+
+```sh
+gq version                      # what is installed, and whether GitHub has a newer commit
+sudo gq upgrade --dry-run       # fetch it and show what would change; install nothing
+sudo gq upgrade                 # the same, then asks, then installs it
+```
+
+What `sudo gq upgrade` does:
+
+1. It fetches `https://github.com/Danesed/gpuq` at `main` (a shallow `git` fetch) into a new
+   folder that only root can change. This is the folder that `install.sh` asks for, so its
+   checks pass by construction.
+2. It prints the installed commit and the new commit, and the installed files that change:
+
+   ```
+   installed: gpuq 0.1.0, commit 194d9e68b3  (/opt/gpuq)
+   new:       commit 5c1f0a7e22  (https://github.com/Danesed/gpuq.git main)
+     M gpuq/sched.py
+     + gpuq/upgrade.py
+     M gpuq/web/app.js
+   install commit 5c1f0a7e22 now? The daemon restarts; running jobs go on. [y/N]
+   ```
+
+3. On `y` it runs the fetched copy's `install.sh`, then deletes the folder.
+
+**Running jobs go on.** `install.sh` stops and starts only the daemon. Each job is a systemd
+unit of its own, outside the daemon's unit, so it keeps running; the new daemon finds it
+again at start (and reads the exit code of a job that ended in between). Queued jobs wait a
+few seconds longer.
+
+Options: `--ref TAG`, `--ref BRANCH` or `--ref FULL_COMMIT_HASH` (default `main`) installs
+that version, also an older one (to go back); `--yes` does not ask (for scripts); `--force`
+installs again the commit that is already installed; `--repo URL` fetches from another git
+URL, for example your own reviewed fork. Without root, `gq upgrade --dry-run` still shows
+the changes.
+
+**What you trust.** The upgrade runs code from GitHub as root: whoever can change the
+repository can run code as root on your server at the next upgrade. To install only code
+you have read, review a commit and install exactly it: `sudo gq upgrade --ref FULL_HASH`.
+Details: [docs/SECURITY.md](docs/SECURITY.md#upgrades-sudo-gq-upgrade).
+
+`gq version` asks GitHub at most every 6 hours (cached in `~/.cache/gpuq`, 5 s timeout; no
+network: one line says so, nothing fails). `gq version --offline` does not ask. No other
+gq command uses the network.
 
 ## Private mode (one user, no root)
 
@@ -587,6 +684,8 @@ measured here (it needs root).
 | `gq details [owner\|all]` | Who sees other users' commands and folders (operators change it). |
 | `gq caps [--max-queued N] [--max-rows N] [--max-spec-mb N] [--max-user-prio N]` | Per-user caps that protect the daemon (operators change them). |
 | `gq init`, `gq notify`, `gq examples`, `gq doctor` | Your setup and help. |
+| `gq version [--offline]` | Installed version and commit; the newest commit on GitHub. |
+| `sudo gq upgrade [--ref REF] [--dry-run] [--yes]` | Install another version from GitHub (see [Upgrade](#upgrade)). |
 | `gq serve` | Run the scheduler in the foreground (normally not needed). |
 
 `gq run` options: `--mem 40G` (peak per GPU), `--gpus N`, `--gpu-ids 2,3`,

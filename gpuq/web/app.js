@@ -10,7 +10,7 @@ const QUEUED = new Set(["PENDING", "HELD"]);
 const css = v => getComputedStyle(document.documentElement).getPropertyValue("--" + v).trim();
 const fmtMem = mb => (+mb >= 1024 ? (+mb / 1024).toFixed(1) + "G" : (+mb || 0) + "M");
 const fmtT = t => t ? new Date(t * 1000).toLocaleString([], {weekday: "short", hour: "2-digit", minute: "2-digit", hour12: false}) : "–";
-let S = null, win = [6, 18], openJob = null, token = "";
+let S = null, openJob = null, token = "";
 
 // Build elements. props: class, text, title, data (object), on (object), style (object), any attribute.
 function h(tag, props, ...kids) { return build(document.createElement(tag), props, kids); }
@@ -46,10 +46,11 @@ async function api(path, body) {
   return j;
 }
 function toast(msg) { const t = $("#toast"); t.textContent = msg; t.style.display = "block"; clearTimeout(t._h); t._h = setTimeout(() => t.style.display = "none", 3500); }
-function userColor(u) {  // stable, well-separated hue per user name
+function userHue(u) {  // stable, well-separated hue per user name
   let x = 2166136261; for (const c of String(u)) { x ^= c.charCodeAt(0); x = Math.imul(x, 16777619) >>> 0; }
-  return `hsl(${(x % 12) * 30 + 15} 62% 50%)`;
+  return (x % 12) * 30 + 15;
 }
+const userColor = u => `hsl(${userHue(u)} 62% 50%)`;
 const dot = u => h("span", {class: "udot", style: {background: userColor(u)}});
 function jobState(j) {
   if (j.state === "PENDING") return String(j.reason || "").startsWith("trigger") ? "trigger" : "queued";
@@ -118,89 +119,390 @@ function renderCards() {
 }
 
 // ---------------------------------------------------------------- Gantt
-function layout(bars, lanes) {
-  return lanes.map(lane => {
-    let rows;
-    if (lane === "wait") rows = bars.filter(b => b.start == null).map(b => [b]);
-    else {
-      rows = [];
-      bars.filter(b => b.start != null && b.gpus.includes(lane)).sort((a, b) => a.start - b.start)
-        .forEach(b => { const r = rows.find(r => r[r.length - 1].end <= b.start); r ? r.push(b) : rows.push([b]); });
-    }
-    return [lane, rows.length ? rows : [[]]];
-  });
+// One lane per GPU: a memory strip (stacked by job, GPU size = full height) and
+// the jobs below it, in sub-lanes when they share the GPU. Then one lane for the
+// CPU core pool (cores in use over time) and one for jobs with no forecast.
+// The window is kept relative to now (view.back / view.ahead, in seconds), so
+// it follows the clock between refreshes.
+const ZOOM = {"1h": [900, 2700], "6h": [5400, 16200], "24h": [21600, 64800], "3d": [86400, 172800]};
+const G = {L: 178, AX: 46, BH: 21, RH: 26, MEM: 22, CPU: 30, GAP: 14};
+const STEPS = [300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200, 86400, 172800];
+let view = {back: ZOOM["24h"][0], ahead: ZOOM["24h"][1], preset: "24h"}, hoverId = null, anim = null, geom = null;
+
+function fmtDur(s) {
+  s = Math.max(0, Math.round(s / 60));
+  if (s < 60) return s + "m";
+  if (s < 1440) return Math.floor(s / 60) + "h" + (s % 60 ? " " + (s % 60) + "m" : "");
+  return Math.floor(s / 1440) + "d" + (Math.floor(s % 1440 / 60) ? " " + Math.floor(s % 1440 / 60) + "h" : "");
 }
+const hhmm = t => new Date(t * 1000).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit", hour12: false});
+const dayName = t => new Date(t * 1000).toLocaleDateString([], {weekday: "short", day: "numeric", month: "short"});
+const live = b => b.state === "running" || b.state === "starting";
+function byUser() { return $("#colorby").value !== "state"; }
+function solid(b) { return byUser() ? userColor(b.user) : stateVar(b.state); }
+function paint(b) { return byUser() ? `url(#ug${userHue(b.user)})` : `url(#sg-${STATES.includes(b.state) ? b.state : "blocked"})`; }
+const MEASURE = {ctx: null, cache: new Map()};
+function textW(s, bold) {  // label width in px (canvas measure, cached)
+  const key = (bold ? "b" : "n") + s;
+  let w = MEASURE.cache.get(key);
+  if (w === undefined) {
+    if (!MEASURE.ctx) MEASURE.ctx = document.createElement("canvas").getContext("2d");
+    MEASURE.ctx.font = `${bold ? 600 : 400} 11.5px ${getComputedStyle(document.body).fontFamily}`;
+    if (MEASURE.cache.size > 5000) MEASURE.cache.clear();
+    w = MEASURE.ctx.measureText(s).width; MEASURE.cache.set(key, w);
+  }
+  return w;
+}
+function fitText(s, px, bold) {  // the longest prefix (with "…") that fits in px
+  if (textW(s, bold) <= px) return s;
+  let lo = 0, hi = s.length;
+  while (lo < hi) { const m = (lo + hi + 1) >> 1; if (textW(s.slice(0, m) + "…", bold) <= px) lo = m; else hi = m - 1; }
+  return lo ? s.slice(0, lo) + "…" : "";
+}
+function coresOf(b) { return b.cpus ? String(b.cpus).split(",").filter(Boolean).length : 0; }
+function memOn(b, c) { return b.mode === "reserved" && !b.mem_mb ? (c ? c.total : 0) : +b.mem_mb || 0; }
+
+function rowsOf(list) {  // first fit: a bar goes in the first sub-lane where it fits
+  const rows = [];
+  list.slice().sort((a, b) => a.start - b.start || a.id - b.id).forEach(b => {
+    const r = rows.find(r => r[r.length - 1].end <= b.start + 1); r ? r.push(b) : rows.push([b]);
+  });
+  return rows;
+}
+
+function ticks(t0, t1, px) {
+  const step = STEPS.find(s => s / (t1 - t0) * px >= 92) || STEPS[STEPS.length - 1];
+  const off = new Date(t0 * 1000).getTimezoneOffset() * 60, out = [];
+  for (let t = Math.ceil((t0 - off) / step) * step + off; t <= t1; t += step) out.push(t);
+  return [out, step];
+}
+
 function renderGantt() {
+  const wrap = $("#ganttwrap"), svg = $("#gantt"), now = S.now;
   const keep = filtered(), byId = Object.fromEntries(S.jobs.map(j => [j.id, j]));
-  const bars = S.bars.filter(b => keep(byId[b.id] || {id: b.id, name: b.name, user: b.user, uid: b.uid, state: b.state}));
-  const lanes = S.gpus.filter(c => c.allowed).map(c => c.index).concat(["wait"]);
-  const W = Math.max(640, $("#ganttwrap").clientWidth - 4), L = 92, RH = 24, now = S.now;
-  let t0 = now - win[0] * 3600, t1 = now + win[1] * 3600;
-  if (win === "fit") {
-    const ts = bars.filter(b => b.start != null).flatMap(b => [b.start, b.service ? b.start : b.end]);
-    t0 = Math.min(now - 1800, ...ts); t1 = Math.max(now + 1800, ...ts);
+  const all = S.bars.filter(b => keep(byId[b.id] || b));
+  const W = Math.max(720, wrap.clientWidth), L = G.L, R = W - 14;
+  const t0 = now - view.back, t1 = now + view.ahead, span = t1 - t0;
+  const X = t => L + (Math.min(Math.max(t, t0), t1) - t0) / span * (R - L);
+  const endOf = b => b.service && live(b) ? t1 : b.end;
+  const inWin = b => b.start != null && b.start < t1 && endOf(b) > t0;
+  const placed = all.filter(inWin), waiting = all.filter(b => b.start == null);
+  const cards = S.gpus.filter(c => c.allowed || placed.some(b => b.gpus.includes(c.index)));
+  const out = [], over = [], pos = {}, hues = new Set();
+  geom = {t0, t1, L, R, W};
+
+  // axis, past shade, grid
+  const [ts, step] = ticks(t0, t1, R - L);
+  let y = G.AX;
+  out.push(sv("rect", {x: L, y: G.AX - 8, width: Math.max(0, X(now) - L), height: 99999, fill: "var(--past)"}));
+  for (const t of ts) {
+    const d = new Date(t * 1000), midnight = d.getHours() === 0 && d.getMinutes() === 0;
+    out.push(sv("line", {x1: X(t), x2: X(t), y1: G.AX - 10, y2: 99999, class: midnight ? "g-grid2" : "g-grid"}));
+    if (Math.abs(X(t) - X(now)) > 46) out.push(sv("text", {class: midnight ? "g-day" : "g-tick", x: X(t), y: G.AX - 16, "text-anchor": "middle",
+                         text: midnight || step >= 86400 ? dayName(t) : hhmm(t)}));
   }
-  const X = t => L + (Math.min(Math.max(t, t0), t1) - t0) / (t1 - t0) * (W - L - 10);
-  const colorOf = b => $("#colorby").value === "user" ? userColor(b.user) : stateVar(b.state);
-  const out = [], pos = {};
-  let y = 26;
-  for (let i = 0; i <= 8; i++) {
-    const t = t0 + i / 8 * (t1 - t0);
-    out.push(sv("text", {class: "axis", x: X(t), y: 14, "text-anchor": "middle", text: fmtT(t)}),
-             sv("line", {x1: X(t), x2: X(t), y1: 18, y2: "100%", stroke: "var(--line)"}));
+  out.push(sv("text", {class: "g-day", x: L, y: 14, text: dayName(t0)}));
+  out.push(sv("text", {class: "g-sub", x: R, y: 14, "text-anchor": "end", text: `window ${fmtDur(span)} · ${hhmm(t0)} → ${hhmm(t1)}`}));
+
+  const laneBg = (h, i) => out.push(sv("rect", {x: 0, y: y - 6, width: W, height: h + 12, fill: i % 2 ? "var(--lane)" : "none"}));
+  const head = (title, sub, meter) => {
+    out.push(sv("text", {class: "g-lane", x: 12, y: y + 14, text: title}));
+    sub.forEach((s, i) => out.push(sv("text", {class: "g-sub", x: 12, y: y + 30 + i * 14, text: s})));
+    if (meter) {  // [[fraction, colour], ...] as a small bar under the title
+      const mx = 12, mw = L - 34, my = y + 33 + (sub.length - 1) * 14 + 4;
+      out.push(sv("rect", {x: mx, y: my, width: mw, height: 5, rx: 2.5, fill: "var(--track)"}));
+      let a = mx;
+      for (const [f, col] of meter) { const w = Math.max(0, Math.min(f, 1)) * mw; out.push(sv("rect", {x: a, y: my, width: w, height: 5, fill: col})); a += w; }
+    }
+  };
+
+  // a strip of stacked areas over time: items [bar, amount]; cap = full height
+  function strip(items, cap, yy, hh, extra) {
+    out.push(sv("rect", {x: L, y: yy, width: R - L, height: hh, rx: 4, fill: "var(--track)"}));
+    const pts = [...new Set([t0, t1, ...items.flatMap(([b]) => [b.start, endOf(b)]).filter(t => t > t0 && t < t1)])].sort((a, b) => a - b);
+    for (let i = 0; i + 1 < pts.length; i++) {
+      const a = pts[i], z = pts[i + 1];
+      let base = 0;
+      for (const [b, amount] of items) {
+        if (!(b.start <= a && endOf(b) >= z) || !amount) continue;
+        const h = Math.min(hh - base, amount / Math.max(cap, 1) * hh);
+        if (h <= 0) break;
+        out.push(sv("rect", {x: X(a), y: yy + hh - base - h, width: Math.max(0.5, X(z) - X(a)), height: h, fill: solid(b),
+                             "fill-opacity": a >= now - 1 && !live(b) ? .38 : live(b) && a >= now - 1 ? .6 : .85}));
+        base += h;
+      }
+    }
+    if (extra) extra();
   }
-  for (const [lane, rows] of layout(bars, lanes)) {
-    const c = S.gpus.find(g => g.index === lane);
-    out.push(sv("text", {class: "lane-label", x: 6, y: y + 16, text: lane === "wait" ? "Waiting" : "GPU " + lane}));
-    if (c && c.foreign.length) out.push(sv("text", {x: 6, y: y + 29, "font-size": 10, fill: "var(--foreign)", text: `foreign ${c.foreign.length}`}));
-    rows.forEach((row, i) => row.forEach(b => {
-      const yy = y + i * RH, a = b.start == null ? X(now) + 4 : X(b.start);
-      const z = b.start == null ? Math.min(W - 10, X(now) + 220) : Math.max(X(b.end), a + 3);
-      pos[b.id] = pos[b.id] || [a, z, yy + RH / 2 - 1];
-      const label = "#" + b.id + " " + b.name + (b.service ? " (service)" : "") + (b.start == null ? " · " + (b.reason || b.state) : "");
-      const g = sv("g", {class: "bar", on: {mousemove: e => tip(e, b), mouseleave: () => { $("#tip").style.display = "none"; }, click: () => showJob(b.id)}},
-        sv("rect", {class: "fill", x: a, y: yy, width: z - a, height: RH - 5, rx: 4, fill: colorOf(b),
-                    "fill-opacity": b.est ? .55 : b.forecast && b.state === "queued" ? .75 : 1,
-                    stroke: b.forecast ? "var(--text)" : "none", "stroke-opacity": b.forecast ? .55 : null,
-                    "stroke-dasharray": b.forecast ? "4 3" : null}),
-        b.mode === "reserved" ? sv("rect", {x: a, y: yy, width: z - a, height: RH - 5, rx: 4, fill: "url(#hatch)"}) : null,
-        sv("text", {x: a + 5, y: yy + 13, "font-size": 11, fill: "#fff", "pointer-events": "none",
-                    text: label.slice(0, Math.max(0, (z - a - 8) / 6))}));
-      out.push(g);
-    }));
-    y += rows.length * RH + 8;
-    out.push(sv("line", {x1: 0, x2: W, y1: y - 4, y2: y - 4, stroke: "var(--line)"}));
+
+  function bar(b, yy) {
+    const a = X(b.start), z = Math.max(X(endOf(b)), a + 4), w = z - a, run = live(b);
+    if (byUser()) hues.add(userHue(b.user));
+    const g = sv("g", {class: "bar " + b.state, data: {id: b.id}});
+    const done = ["done", "failed", "cancelled"].includes(b.state), queued = !run && !done;
+    g.append(sv("rect", {class: "base" + (run ? " remain" : ""), x: a, y: yy, width: w, height: G.BH, rx: 6,
+      fill: b.state === "cancelled" ? "var(--cancelled)" : paint(b),
+      "fill-opacity": run ? .34 : queued ? .2 : b.state === "cancelled" ? .35 : .5,
+      stroke: b.state === "failed" ? "var(--failed)" : queued ? solid(b) : "none", "stroke-width": b.state === "failed" ? 1.6 : 1.2,
+      "stroke-dasharray": queued ? "4 3" : null}));
+    if (run) {
+      const p = Math.max(X(Math.min(now, endOf(b))) - a, 0);
+      g.append(sv("rect", {x: a, y: yy, width: Math.min(p, w), height: G.BH, rx: 6, fill: paint(b)}));
+      if (p > 3 && p < w - 2) g.append(sv("rect", {x: a + p - 2, y: yy, width: 2, height: G.BH, fill: "#fff", "fill-opacity": .75}));
+    }
+    if (b.mode === "reserved") g.append(sv("rect", {x: a, y: yy, width: w, height: G.BH, rx: 6, fill: "url(#hatch)"}));
+    if (b.service && run) g.append(sv("text", {class: "g-lbl", x: z - 4, y: yy + 15, "text-anchor": "end", text: "∞"}));
+    // label: name first, then owner and the time that matters for this state
+    const room = w - 14;
+    if (room >= 14) {
+      const gone = Math.max(0, now - b.start), dur = endOf(b) - b.start;
+      const when = run ? (b.service ? "service" : `ends ${hhmm(b.end)} · ${Math.min(99, Math.round(100 * gone / Math.max(dur, 1)))}%`)
+        : queued ? `starts ${hhmm(b.start)}` : b.state === "failed" ? "failed" : fmtDur(dur);
+      const main = (b.state === "failed" ? "✕ " : "") + (b.mode === "reserved" ? "🔒 " : "") + `#${b.id} ${b.name}`;
+      const rest = ` · ${b.user} · ${when}`;
+      const label = cls => {
+        let nm = fitText(main, room, true);
+        if (nm.length < String(b.id).length + 3) nm = textW(`#${b.id}`, true) <= room ? `#${b.id}` : "";
+        const t = sv("text", {class: cls, x: a + 7, y: yy + 15}, sv("tspan", {class: "nm", text: nm}));
+        const left = room - textW(main, true);
+        if (left > 36) t.append(sv("tspan", {class: "dim", text: fitText(rest, left, false)}));
+        return t;
+      };
+      if (run) {  // white on the part done so far, dark on the rest
+        const p = Math.min(Math.max(X(Math.min(now, endOf(b))) - a, 0), w), cid = `pc${b.id}-${Math.round(yy)}`;
+        g.append(sv("clipPath", {id: cid + "a"}, sv("rect", {x: a, y: yy, width: p, height: G.BH})),
+                 sv("clipPath", {id: cid + "b"}, sv("rect", {x: a + p, y: yy, width: Math.max(0, w - p), height: G.BH})));
+        g.append(build(label("g-lbl on"), {"clip-path": `url(#${cid}a)`}, []), build(label("g-lbl"), {"clip-path": `url(#${cid}b)`}, []));
+      } else g.append(label("g-lbl"));
+    }
+    g.addEventListener("mouseenter", e => hover(b, e));
+    g.addEventListener("mousemove", e => moveTip(e));
+    g.addEventListener("mouseleave", () => hover(null));
+    g.addEventListener("click", () => showJob(b.id));
+    over.push(g);
+    pos[b.id] = pos[b.id] || [a, z, yy + G.BH / 2];
   }
-  for (const b of bars) for (const d of b.deps) if (pos[d] && pos[b.id]) {
-    const [, xa, ya] = pos[d], [xb, , yb] = pos[b.id];
-    out.push(sv("path", {d: `M${xa},${ya} C${xa + 24},${ya} ${xb - 24},${yb} ${xb},${yb}`, fill: "none", stroke: "var(--muted)", "marker-end": "url(#arr)"}));
+
+  // GPU lanes
+  cards.forEach((c, li) => {
+    const mine = placed.filter(b => b.gpus.includes(c.index)), rows = rowsOf(mine);
+    const h = G.MEM + 8 + Math.max(1, rows.length) * G.RH;
+    laneBg(Math.max(h, 64), li);
+    const used = c.total - c.free, fm = c.foreign_used;
+    head(`GPU ${c.index}`, [`${fmtMem(used)} / ${fmtMem(c.total)} · util ${c.util}%` + (c.allowed ? "" : " · not shared")],
+         [[c.ours_used / c.total, "var(--ours)"], [fm / c.total, "var(--foreign)"], [Math.max(0, used - c.ours_used - fm) / c.total, "var(--blocked)"]]);
+    if (fm) out.push(sv("text", {class: "g-sub g-foreign", x: 12, y: y + 58, text: `foreign ${fmtMem(fm)} (${c.foreign.length} proc)`}));
+    strip(mine.map(b => [b, memOn(b, c)]), c.total, y, G.MEM, () => {
+      if (fm) out.push(sv("rect", {x: X(now), y: y, width: R - X(now), height: fm / c.total * G.MEM, fill: "url(#fhatch)"}));
+    });
+    // idle gaps: no job of ours on this GPU
+    const busy = mine.map(b => [Math.max(b.start, t0), Math.min(endOf(b), t1)]).sort((p, q) => p[0] - q[0]);
+    let cur = t0;
+    const gaps = [];
+    for (const [a, z] of busy) { if (a > cur) gaps.push([cur, a]); cur = Math.max(cur, z); }
+    if (cur < t1) gaps.push([cur, t1]);
+    const by = y + G.MEM + 8;
+    for (const [a, z] of gaps) {
+      const xa = X(a) + 2, xz = X(z) - 2;
+      if (xz - xa < 46 || z - a < 900) continue;
+      out.push(sv("rect", {class: "g-idle", x: xa, y: by, width: xz - xa, height: G.BH, rx: 6}));
+      if (xz - xa > 70) out.push(sv("text", {class: "g-idletext", x: (xa + xz) / 2, y: by + 14.5, "text-anchor": "middle",
+        text: (z >= t1 - 1 && a >= now ? `idle from ${hhmm(a)}` : `idle ${fmtDur(z - a)}`)}));
+    }
+    rows.forEach((row, i) => row.forEach(b => bar(b, by + i * G.RH)));
+    y += Math.max(h, 64) + G.GAP;
+  });
+
+  // CPU core pool
+  const k = S.cores;
+  laneBg(G.CPU + 22, cards.length);
+  head("CPU cores", [`${k.used} given / ${k.pool} in pool`], [[k.used / Math.max(1, k.pool), "var(--accent)"]]);
+  const seen = new Set();
+  strip(placed.filter(b => !seen.has(b.id) && seen.add(b.id)).map(b => [b, coresOf(b)]), k.pool, y, G.CPU);
+  y += G.CPU + 22 + G.GAP;
+  const yNow = y - G.GAP + 4;
+
+  // jobs with no forecast: pills, several per line
+  if (waiting.length) {
+    let px = L, py = y, lines = 1;
+    const pills = waiting.map(b => {
+      const tag = {held: "held", trigger: "waits for trigger"}[b.state] || b.reason || "blocked";
+      const text = `#${b.id} ${b.name} · ${b.user} · ${tag}`, w = Math.min(360, 30 + textW(text, false));
+      if (px + w > R && px > L) { px = L; py += G.RH; lines++; }
+      const p = [b, px, py, w, text]; px += w + 6; return p;
+    });
+    laneBg(lines * G.RH + 6, cards.length + 1);
+    head("Waiting", [`${waiting.length} job${waiting.length > 1 ? "s" : ""}, no forecast`]);
+    for (const [b, x0, y0, w, text] of pills) {
+      if (byUser()) hues.add(userHue(b.user));
+      const g = sv("g", {class: "bar " + b.state, data: {id: b.id}},
+        sv("rect", {class: "base", x: x0, y: y0, width: w, height: G.BH, rx: 10.5, fill: paint(b), "fill-opacity": .18,
+                    stroke: b.state === "held" ? "var(--held)" : solid(b), "stroke-dasharray": "2 3"}),
+        sv("circle", {cx: x0 + 10, cy: y0 + G.BH / 2, r: 3.5, fill: b.state === "held" ? "var(--held)" : b.state === "trigger" ? "var(--trigger)" : "var(--blocked)"}),
+        sv("text", {class: "g-lbl", x: x0 + 19, y: y0 + 15, text: fitText(text, w - 27, false)}));
+      g.addEventListener("mouseenter", e => hover(b, e));
+      g.addEventListener("mousemove", e => moveTip(e));
+      g.addEventListener("mouseleave", () => hover(null));
+      g.addEventListener("click", () => showJob(b.id));
+      over.push(g);
+      pos[b.id] = pos[b.id] || [x0, x0 + w, y0 + G.BH / 2];
+    }
+    y += lines * G.RH + 6 + G.GAP;
   }
-  out.push(sv("line", {x1: X(now), x2: X(now), y1: 18, y2: y, stroke: "var(--failed)", "stroke-width": 2}, sv("title", {text: "now"})));
-  const svg = $("#gantt");
-  svg.setAttribute("height", y + 6); svg.setAttribute("width", W);
+  // now: under the bars (a running bar shows it as a white tick), its pill on top
+  const xn = X(now), showNow = now >= t0 && now <= t1;
+  if (showNow) out.push(sv("line", {class: "g-now", x1: xn, x2: xn, y1: G.AX - 6, y2: yNow}));
+  out.push(...over);
+
+  // dependencies: from the end of the earlier job to the start of the later one
+  for (const b of all) for (const d of b.deps) if (pos[d] && pos[b.id]) {
+    const [, xa, ya] = pos[d], [xb, , yb] = pos[b.id], dx = Math.max(24, Math.abs(xb - xa) / 2);
+    out.push(sv("path", {class: "dep", data: {a: d, b: b.id}, d: `M${xa},${ya} C${xa + dx},${ya} ${xb - dx},${yb} ${xb - 2},${yb}`,
+                         fill: "none", stroke: "var(--muted)", "stroke-width": 1.2, "marker-end": "url(#arr)"}));
+  }
+
+  // now
+  if (showNow) {
+    const pw = textW("now " + hhmm(now), true) + 18;
+    out.push(sv("rect", {x: xn - pw / 2, y: 20, width: pw, height: 18, rx: 9, fill: "var(--now)"}));
+    out.push(sv("text", {class: "g-nowtext", x: xn, y: 33, "text-anchor": "middle", text: "now " + hhmm(now)}));
+  }
+
   const defs = sv("defs", null,
+    [...hues].map(hh => sv("linearGradient", {id: "ug" + hh, x1: 0, y1: 0, x2: 0, y2: 1},
+      sv("stop", {offset: 0, "stop-color": `hsl(${hh} 78% 62%)`}), sv("stop", {offset: 1, "stop-color": `hsl(${hh} 66% 46%)`}))),
+    STATES.map(s => sv("linearGradient", {id: "sg-" + s, x1: 0, y1: 0, x2: 0, y2: 1},
+      sv("stop", {offset: 0, "stop-color": `var(--${s})`}), sv("stop", {offset: 1, "stop-color": `var(--${s})`, "stop-opacity": .78}))),
     sv("pattern", {id: "hatch", width: 6, height: 6, patternUnits: "userSpaceOnUse", patternTransform: "rotate(45)"},
-      sv("line", {x1: 0, y1: 0, x2: 0, y2: 6, stroke: "#000", "stroke-opacity": .35, "stroke-width": 2})),
+      sv("line", {x1: 0, y1: 0, x2: 0, y2: 6, stroke: "#000", "stroke-opacity": .28, "stroke-width": 2})),
+    sv("pattern", {id: "fhatch", width: 5, height: 5, patternUnits: "userSpaceOnUse", patternTransform: "rotate(-45)"},
+      sv("rect", {width: 5, height: 5, fill: "var(--foreign)", "fill-opacity": .25}),
+      sv("line", {x1: 0, y1: 0, x2: 0, y2: 5, stroke: "var(--foreign)", "stroke-width": 1.6})),
     sv("marker", {id: "arr", markerWidth: 8, markerHeight: 8, refX: 7, refY: 4, orient: "auto"},
       sv("path", {d: "M0,0 L8,4 L0,8z", fill: "var(--muted)"})));
+  svg.setAttribute("height", y); svg.setAttribute("width", W);
   fill(svg, defs, out);
-  fill($("#legend"), STATES.map(s => h("span", null, h("i", {style: {background: `var(--${s})`}}), s)),
-    h("span", null, h("i", {style: {background: "repeating-linear-gradient(45deg,#888 0 2px,transparent 2px 5px)"}}), "reserved GPU"),
-    h("span", null, h("i", {style: {border: "1px dashed var(--text)"}}), "forecast"),
-    h("span", null, h("i", {style: {background: "var(--failed)", width: "2px"}}), "now"));
+  if (hoverId != null) mark(hoverId);
+  renderLegend(all);
+  document.querySelectorAll("[data-win]").forEach(x => x.classList.toggle("on", x.dataset.win === view.preset));
 }
-function tip(e, b) {
-  const rows = [["job", `#${b.id} ${b.name}`], ["user", b.user], ["state", b.state + (b.reason ? ` (${b.reason})` : "")],
-    ["prio", b.prio], ["mode", b.mode], ["GPUs", b.gpus.join(",") || `${b.ngpus}× not chosen yet`],
-    ["memory", fmtMem(b.mem_mb) + (b.used ? " · using " + Object.values(b.used).map(fmtMem).join("/") : "")],
-    ["cores", b.cpus || "–"], ["start", fmtT(b.start) + (b.forecast && b.state === "queued" ? " (forecast)" : "")],
-    ["end", b.service ? "service: runs until stopped" : fmtT(b.end) + (b.forecast ? " (forecast" + (b.est ? ", estimated duration" : "") + ")" : "")],
-    ["after", b.deps.join(", ") || "–"]];
+
+function renderLegend(bars) {
+  const keys = [["run", "running (solid = done so far)"], ["fc", "forecast"], ["done", "finished"], ["fail", "failed"],
+                ["res", "reserved GPU"], ["idle", "idle GPU"], ["mem", "memory used (strip)"], ["now", "now"]];
+  const users = [...new Set(bars.map(b => b.user))].sort((a, b) => (b === S.me.user) - (a === S.me.user) || a.localeCompare(b));
+  fill($("#legend"),
+    byUser() ? users.map(u => h("span", {class: "lu"}, dot(u), u + (u === S.me.user ? " (you)" : "")))
+      : STATES.map(s => h("span", null, h("i", {style: {background: `var(--${s})`}}), s)),
+    h("span", {class: "lsep"}), keys.map(([k, t]) => h("span", null, h("i", {class: "lk " + k}), t)));
+}
+
+function related(id) {
+  const ids = new Set([id]), b = S.bars.find(x => x.id === id);
+  if (b) b.deps.forEach(d => ids.add(d));
+  S.bars.forEach(x => { if (x.deps.includes(id)) ids.add(x.id); });
+  return ids;
+}
+function mark(id) {
+  const svg = $("#gantt"), ids = id == null ? null : related(id);
+  svg.classList.toggle("hovering", id != null);
+  svg.querySelectorAll(".bar").forEach(g => g.classList.toggle("hl", !!ids && ids.has(+g.dataset.id)));
+  svg.querySelectorAll(".dep").forEach(p => p.classList.toggle("hl", !!ids && (+p.dataset.a === id || +p.dataset.b === id)));
+}
+function hover(b, e) {
+  hoverId = b ? b.id : null;
+  mark(hoverId);
+  if (!b) { $("#tip").style.display = "none"; return; }
+  tip(b); moveTip(e);
+}
+function moveTip(e) {
   const t = $("#tip");
-  fill(t, h("table", null, rows.map(([k, v]) => h("tr", null, h("td", null, h("b", {text: k})), h("td", {text: v})))));
-  t.style.display = "block";
-  t.style.left = Math.min(e.clientX + 14, innerWidth - 390) + "px"; t.style.top = Math.min(e.clientY + 14, innerHeight - 260) + "px";
+  if (t.style.display !== "block") return;
+  const r = t.getBoundingClientRect();
+  t.style.left = Math.max(8, Math.min(e.clientX + 16, innerWidth - r.width - 12)) + "px";
+  t.style.top = (e.clientY + 18 + r.height < innerHeight ? e.clientY + 18 : Math.max(8, e.clientY - r.height - 14)) + "px";
 }
+function tip(b) {
+  const now = S.now, run = live(b), c = S.gpus.find(g => b.gpus.includes(g.index));
+  const mem = memOn(b, c), pct = c && mem ? ` (${Math.round(100 * mem / c.total)}% of GPU ${c.index})` : "";
+  const fc = b.forecast && b.state === "queued" ? " · forecast" : "";
+  const rows = [
+    ["user", b.user], ["GPUs", b.gpus.join(", ") || `${b.ngpus} needed, not chosen yet`],
+    ["memory", (b.mode === "reserved" && !b.mem_mb ? "whole GPU" : fmtMem(b.mem_mb) + " per GPU" + pct)
+      + (b.used && Object.keys(b.used).length ? " · using " + Object.values(b.used).map(fmtMem).join(" / ") : "")],
+    ["cores", b.cpus ? `${coresOf(b)} (${b.cpus})` : "–"], ["mode", b.mode + " · prio " + b.prio],
+    ["start", b.start == null ? "–" : `${fmtT(b.start)}${fc}` + (b.start > now ? ` (in ${fmtDur(b.start - now)})` : "")],
+    ["end", b.service ? "service: runs until stopped" : b.end == null ? "–"
+      : `${fmtT(b.end)}${b.forecast ? " · forecast" + (b.est ? " (estimated duration)" : "") : ""}` + (b.end > now ? ` (in ${fmtDur(b.end - now)})` : "")],
+    ["duration", b.start != null && b.end != null && !b.service ? fmtDur(b.end - b.start) + (run ? ` · ${Math.round(100 * Math.min(1, (now - b.start) / Math.max(1, b.end - b.start)))}% done` : "") : "–"],
+    ["after", b.deps.join(", ") || "–"], ["note", b.reason || "–"]];
+  fill($("#tip"),
+    h("div", {class: "tiphead"}, dot(b.user), h("b", {text: `#${b.id} ${b.name}`}),
+      h("span", {class: "state", style: {background: stateVar(b.state)}, text: b.state})),
+    h("table", null, rows.filter(([k, v]) => v !== "–" || ["start", "end"].includes(k)).map(([k, v]) =>
+      h("tr", null, h("td", {class: "tk", text: k}), h("td", {text: v})))),
+    h("div", {class: "small", text: "click for details"}));
+  $("#tip").style.display = "block";
+}
+
+// zoom and pan: buttons, ctrl+wheel (zoom at the pointer), shift+wheel or drag (pan)
+function setView(back, ahead, preset, animate) {
+  const span = Math.min(14 * 86400, Math.max(600, back + ahead)), c = (back - ahead) / 2;
+  back = span / 2 + c; ahead = span / 2 - c;
+  const from = {back: view.back, ahead: view.ahead};
+  view = {back, ahead, preset: preset || null};
+  if (anim) cancelAnimationFrame(anim);
+  if (!animate || matchMedia("(prefers-reduced-motion: reduce)").matches) { renderGantt(); return; }
+  const t0 = performance.now(), to = {back, ahead};
+  const stepFn = t => {
+    const p = Math.min(1, (t - t0) / 240), e = 1 - Math.pow(1 - p, 3);
+    view.back = from.back + (to.back - from.back) * e; view.ahead = from.ahead + (to.ahead - from.ahead) * e;
+    renderGantt();
+    anim = p < 1 ? requestAnimationFrame(stepFn) : null;
+  };
+  anim = requestAnimationFrame(stepFn);
+}
+function fitView() {
+  const keep = filtered(), byId = Object.fromEntries(S.jobs.map(j => [j.id, j]));
+  const ts = S.bars.filter(b => b.start != null && keep(byId[b.id] || b)).flatMap(b => [b.start, b.service ? b.start : b.end]);
+  const a = Math.min(S.now - 1800, ...ts), z = Math.max(S.now + 1800, ...ts), pad = (z - a) * .03;
+  return [S.now - a + pad, z - S.now + pad];
+}
+(function wireZoom() {
+  const wrap = $("#ganttwrap");
+  document.querySelectorAll("[data-win]").forEach(b => b.addEventListener("click", () => {
+    const w = b.dataset.win, [bk, ah] = w === "fit" ? fitView() : ZOOM[w];
+    setView(bk, ah, w, true);
+  }));
+  wrap.addEventListener("wheel", e => {
+    if (!S || !geom) return;
+    const span = view.back + view.ahead, spp = span / (geom.R - geom.L);
+    if (e.ctrlKey || e.metaKey) {
+      e.preventDefault();
+      const r = wrap.getBoundingClientRect(), f = Math.exp(Math.max(-60, Math.min(60, e.deltaY)) * .006);
+      const at = Math.min(Math.max((e.clientX - r.left - geom.L) / (geom.R - geom.L), 0), 1);
+      const tc = -view.back + at * span, ns = Math.min(14 * 86400, Math.max(600, span * f));
+      setView(-(tc - at * ns), tc + (1 - at) * ns, null, false);
+    } else if (e.shiftKey || Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
+      e.preventDefault();
+      const d = (e.shiftKey ? e.deltaY : e.deltaX) * spp;
+      setView(view.back - d, view.ahead + d, null, false);
+    }
+  }, {passive: false});
+  let drag = null;
+  wrap.addEventListener("pointerdown", e => {
+    if (e.button !== 0 || e.target.closest(".bar")) return;
+    drag = {x: e.clientX, back: view.back, ahead: view.ahead}; wrap.classList.add("dragging"); wrap.setPointerCapture(e.pointerId);
+  });
+  wrap.addEventListener("pointermove", e => {
+    if (!drag || !geom) return;
+    const d = (e.clientX - drag.x) * (drag.back + drag.ahead) / (geom.R - geom.L);
+    if (!anim) anim = requestAnimationFrame(() => { anim = null; setView(drag ? drag.back + d : view.back, drag ? drag.ahead - d : view.ahead, null, false); });
+  });
+  const end = () => { drag = null; wrap.classList.remove("dragging"); };
+  wrap.addEventListener("pointerup", end); wrap.addEventListener("pointercancel", end);
+  wrap.addEventListener("dblclick", e => { if (!e.target.closest(".bar")) setView(...ZOOM["24h"], "24h", true); });
+})();
 
 // ---------------------------------------------------------------- job table + drag
 function renderTable() {
@@ -329,7 +631,7 @@ const TOUR = [
   ["#gpusec", "GPUs", "One card per GPU. The bar shows memory: blue = our jobs, light blue = memory kept for jobs that are still growing, red = processes outside gpuq."],
   ["#jobsec", "The queue", "All jobs of all users. Click a row for details, the live log and the actions. Your own jobs have the buttons; other users' jobs are read-only and their commands are hidden."],
   ["#jobsec", "Reorder", "Drag a queued job by its ⠿ handle to change its place within the same priority. To jump ahead of other priorities, open it and change the priority."],
-  ["#ganttsec", "The timeline", "One lane per GPU. Solid bars are real; dashed bars are the forecast of the scheduler. Hatched = reserved GPU. The red line is now."]];
+  ["#ganttsec", "The timeline", "One lane per GPU: on top, its memory over time; below, the jobs, coloured by user. Running jobs are solid up to now; dashed bars are the forecast. The red line is now. Drag to pan, ctrl + wheel to zoom, hover a bar for details."]];
 function tour(i = 0) {
   document.querySelectorAll(".tour").forEach(e => e.remove());
   document.querySelectorAll(".tour-hl").forEach(e => e.classList.remove("tour-hl"));
@@ -350,8 +652,6 @@ function tour(i = 0) {
 $("#tourbtn").addEventListener("click", () => tour(0));
 
 // ---------------------------------------------------------------- wiring
-document.querySelectorAll("[data-win]").forEach(b => b.addEventListener("click", () => {
-  win = b.dataset.win === "fit" ? "fit" : b.dataset.win.split(",").map(Number); renderGantt(); }));
 ["search", "mine", "colorby"].forEach(id => $("#" + id).addEventListener("input", () => { renderGantt(); renderTable(); }));
 addEventListener("keydown", e => { if (e.key === "Escape") closeJob(); });
 addEventListener("resize", () => S && renderGantt());

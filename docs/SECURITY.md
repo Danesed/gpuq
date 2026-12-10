@@ -94,6 +94,50 @@ Jobs do **not** inherit this sandbox (round 4, R4-8): each job is its own transi
 forked by the service manager (next section). `PrivateTmp` and `ProtectHome` stay off because
 the helpers, as the user, read trigger and exit files in `/tmp` and in homes.
 
+### Upgrades (`sudo gq upgrade`)
+
+`gq upgrade` installs another version of gpuq from git, as root. It is a convenience for
+what the admin did by hand before: copy the source into a root-only folder, then run its
+`install.sh`.
+
+- **Root runs code from GitHub.** The upgrade runs, as root, the `install.sh` of the code it
+  fetched, and the daemon then runs that code as root. **Trust assumption:** whoever can
+  change the repository `https://github.com/Danesed/gpuq` (its maintainers, a stolen
+  maintainer account, GitHub itself) can run code as root on the next upgrade. If that is
+  not acceptable, pin a reviewed commit (`--ref FULL_HASH`) or install from your own copy.
+- **Only from the configured place, at a named ref.** The URL is fixed in the code
+  (`upgrade.UPSTREAM`); only root can name another (`--repo URL`, typed on the command line;
+  no environment variable or user file can change it). The ref is `main` unless root names
+  a branch, tag or full commit hash with `--ref`. A ref must match
+  `[A-Za-z0-9][A-Za-z0-9._/-]*` without `..`, so it can never be read as a git option.
+- **No code from a user's folder.** The copy is fetched (`git init`, `git fetch --depth 1`,
+  `git checkout`) into a new 0700 folder made by `mkdtemp` as root, with umask 022. So it is
+  owned by root and writable by nobody else by construction, and `install.sh` still checks
+  that (it refuses anything else, as before). git runs with a fixed environment
+  (`PATH=/usr/local/bin:/usr/bin:/bin`, `HOME` = the home of the real uid, that is root's,
+  never the home of the user who called `sudo`, no terminal prompts), from `/`, so no
+  repository setting of a user's folder applies. The folder is deleted at the end.
+- **The admin sees what changes.** Before it installs, `gq upgrade` prints the installed
+  commit, the new commit and every installed file that is added, removed or changed, and
+  asks (`--yes` skips the question; without a terminal it refuses unless `--yes`).
+  `--dry-run` installs nothing (as a user: fetch and compare only; as root: also
+  `install.sh --dry-run`). Without root and without `--dry-run`, it refuses.
+- **Integrity.** git checks object hashes, and https checks the server. Commits and tags are
+  not signature-checked: the trust is in the repository, as above.
+- **Running jobs.** `install.sh` stops and starts only the daemon. Jobs are transient units in
+  the users' slices, outside `gpuq.service`'s cgroup, so `KillMode=control-group` does not
+  reach them. At start the new daemon takes them back (`Scheduler.__init__`): a RUNNING row
+  whose process still runs is watched again (event ADOPT); one that ended while no daemon
+  ran gets its exit code from its exit file; a STARTING row is adopted by its unit name
+  (`reconcile`, `adopt_unit`). New jobs can be queued only while the daemon is up, and queued
+  jobs start a few seconds later than they would have.
+- `install.sh` writes `/opt/gpuq/VERSION` (version, commit, date). It reads the commit from the
+  source's `.git` files without running git, so no setting in the source runs.
+- `gq version` (any user) shows that file. It also asks GitHub for the commit of `main`
+  (`git ls-remote`, no code fetched, 5 s timeout, the answer cached for 6 h in
+  `~/.cache/gpuq/upstream.json`); a failure is one line of output, never an error. No other
+  command contacts the network. `--offline` skips the check.
+
 ### Identity
 
 - Clients talk to the daemon over the Unix socket `/run/gpuq/gpuq.sock` (mode 0666).
@@ -491,6 +535,7 @@ adds no right: everything it does, the user can do with `gq cancel` and `gq logs
 - `gpuq/wrap.py`: `drop()` runs as root; everything after it runs as the user.
 - `gpuq/web.py` and `gpuq/web/app.js`.
 - `systemd/gpuq.service`, `install.sh`.
+- `gpuq/upgrade.py`: `cmd_upgrade`, `fetch`, `git_env`, `REF_RE` (root runs fetched code).
 
 ## 8. Changelog: security hardening by round
 

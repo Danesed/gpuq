@@ -5,12 +5,13 @@ import argparse
 import datetime as dt
 import fcntl
 import os
+import shutil
 import signal
 import subprocess
 import sys
 import time
 
-from . import api, gantt, gpu, sched, store
+from . import api, gantt, gpu, sched, store, upgrade
 from .ops import UserError
 from .store import clean, fmt_dur, fmt_mem
 
@@ -234,8 +235,57 @@ def when(text, now, future):
             raise UserError(f"bad time {text!r}: use 6h, 30m or 2026-12-08T10:00")
 
 
+def gantt_window(a, s):
+    """(t0, t1) of the terminal timeline: --since/--until, else --window
+    (default 24h: 6 h back, 18 h ahead), --all: every bar."""
+    now = s["now"]
+    if a.all:
+        ts = [t for b in s["bars"] if b["start"] is not None for t in (b["start"], b["end"])]
+        return (min(ts + [now - 3600]), max(ts + [now + 3600]))
+    back, ahead = gantt.WINDOWS[a.window]
+    since, until = when(a.since, now, False), when(a.until, now, True)
+    return (since if since is not None else now - back,
+            until if until is not None else now + ahead)
+
+
+def gantt_frame(a, height=None):
+    s = api.call("snapshot")  # one call per frame: the only load on the daemon
+    lanes = idlist(a.gpus) or [c["index"] for c in s["gpus"] if c["allowed"]]
+    t0, t1 = gantt_window(a, s)
+    sel = gantt.select(s["bars"], idlist(a.gpus), a.state.split(",") if a.state else None)
+    color = {"always": True, "never": False}.get("never" if a.no_color else a.color)
+    width = a.width or shutil.get_terminal_size((120, 40)).columns
+    return gantt.render_text(sel, foreign_of(s), lanes, s["now"], t0, t1, color=color,
+                             width=width, cards=s["gpus"], cores=s.get("cores"),
+                             me=(s.get("me") or {}).get("user"), all_rows=a.all, height=height)
+
+
 def cmd_gantt(a):
     from . import web
+    if not (a.html or a.png or a.pdf):
+        if not a.watch:
+            print(gantt_frame(a), flush=True)
+            return
+        out, tty = sys.stdout, sys.stdout.isatty()
+        if tty:
+            out.write("\x1b[?1049h\x1b[?25l")  # alternate screen, no cursor (like top)
+        try:
+            while True:
+                rows = shutil.get_terminal_size((120, 40)).lines
+                text = gantt_frame(a, height=rows - 1 if tty else None)
+                if tty:
+                    out.write("\x1b[H" + text.replace("\n", "\x1b[K\n") + "\x1b[K\x1b[J")
+                else:
+                    out.write(text + "\n\n")
+                out.flush()
+                time.sleep(max(1.0, a.watch))
+        except KeyboardInterrupt:
+            pass
+        finally:
+            if tty:
+                out.write("\x1b[?25h\x1b[?1049l")
+                out.flush()
+        return
     while True:
         s = api.call("snapshot")
         now = s["now"]
@@ -251,11 +301,6 @@ def cmd_gantt(a):
         for path in (a.png, a.pdf):
             if path:
                 gantt.render_image(sel, foreign_of(s), lanes, now, path, since, until)
-        if not (a.html or a.png or a.pdf):
-            color = {"always": True, "never": False}.get(a.color)
-            text = gantt.render_text(sel, foreign_of(s), lanes, now, since, until,
-                                     color=color, width=a.width)
-            print(("\x1b[H\x1b[2J" if a.watch else "") + text, flush=True)
         if not a.watch:
             return
         time.sleep(max(1.0, a.watch))
@@ -307,6 +352,14 @@ def cmd_examples(a):
 def cmd_init(a):
     from . import onboard
     onboard.wizard(a)
+
+
+def cmd_version(a):
+    upgrade.cmd_version(a)
+
+
+def cmd_upgrade(a):
+    upgrade.cmd_upgrade(a)
 
 
 def cmd_doctor(a):
@@ -492,14 +545,21 @@ def parser():
     s = sub.add_parser("gantt", help="Gantt chart of past, running and queued jobs")
     s.add_argument("--gpus", action="append", help="only these GPUs")
     s.add_argument("--state", help="e.g. running,queued")
-    s.add_argument("--since", help="6h (ago) or ISO time")
-    s.add_argument("--until", help="12h (ahead) or ISO time")
+    s.add_argument("--window", choices=tuple(gantt.WINDOWS), default="24h",
+                   help="around now: 1h, 6h, 24h (default: 6 h back, 18 h ahead) or 3d")
+    s.add_argument("--since", help="start: 6h (ago) or ISO time (overrides --window)")
+    s.add_argument("--until", help="end: 12h (ahead) or ISO time (overrides --window)")
+    s.add_argument("--all", action="store_true",
+                   help="all of the history: every bar, and every job in the table")
     s.add_argument("--html", help="write a self-contained HTML page")
     s.add_argument("--png")
     s.add_argument("--pdf")
-    s.add_argument("--watch", type=float, help="redraw every N seconds")
-    s.add_argument("--color", choices=("auto", "always", "never"), default="auto")
-    s.add_argument("--width", type=int)
+    s.add_argument("--watch", type=float, nargs="?", const=5.0, metavar="SEC",
+                   help="redraw in place every SEC seconds (default 5), like top; Ctrl-C ends")
+    s.add_argument("--color", choices=("auto", "always", "never"), default="auto",
+                   help="auto: colour on a terminal, unless NO_COLOR is set")
+    s.add_argument("--no-color", action="store_true", help="same as --color never")
+    s.add_argument("--width", type=int, help="columns (default: the terminal's)")
     s = sub.add_parser("ui", help="web dashboard on a private socket (prints the ssh -L line)")
     s.add_argument("--port", type=int, default=int(os.environ.get("GPUQ_UI_PORT", 0)),
                    help="the laptop's port in the ssh line (default 8765); with --tcp, the "
@@ -531,6 +591,7 @@ def parser():
     s.add_argument("--tick", type=float, default=(float(os.environ["GPUQ_TICK"])
                                                   if os.environ.get("GPUQ_TICK") else None),
                    help="fixed tick in seconds (default: adaptive)")
+    upgrade.add_parsers(sub)
     return p
 
 
