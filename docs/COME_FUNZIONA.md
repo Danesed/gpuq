@@ -44,7 +44,9 @@ Poi, ogni giorno:
 gpuq python train.py --lr 1e-4      # passa dalla coda; si comporta come il comando
 gq run python train.py --lr 1e-4    # oppure: mettilo in coda e torna subito (stampa l'id)
 gq top                              # vista live (oppure gq ui per la pagina web)
-gq ls        /  gq logs 12          # i tuoi job, e il log del job 12
+gq                                  # le GPU e i job a colpo d'occhio
+gq logs 12   /  gq show 12          # il log del job 12, e tutto quello che lo riguarda
+gq help                             # i comandi, per compito (gq help agents: guida per agenti AI)
 ```
 
 `gq run` non vuole opzioni. Il resto lo ricava gpuq:

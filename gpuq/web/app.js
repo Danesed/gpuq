@@ -87,8 +87,11 @@ function render() {
   if (!S.prefs) S.prefs = {};
   if (!render.themed) { applyTheme(S.prefs.theme || "auto"); render.themed = true; }
   fill($("#who"), dot(S.me.user), h("b", {text: S.me.user}), S.me.admin ? " · operator" : "");
-  fill($("#mode"), h("b", {text: S.me.mode === "system" ? "system" : "private"}), S.me.mode === "system" ? " daemon" : " · only you");
-  $("#clock").textContent = (STATIC ? "snapshot " : "") + new Date(S.now * 1000).toLocaleTimeString();
+  $("#who").title = S.me.mode === "system" ? "System mode: one scheduler for all users of this server" : "Private mode: only your jobs are scheduled";
+  const n = st => S.jobs.filter(j => st.includes(j.state)).length;
+  fill($("#sum"), h("b", {text: n(["RUNNING", "STARTING", "ADMITTED"])}), " running · ", h("b", {text: n(["PENDING"])}), " queued",
+    n(["HELD"]) ? [" · ", h("b", {text: n(["HELD"])}), " held"] : null);
+  $("#clock").textContent = (STATIC ? "snapshot " : "updated ") + new Date(S.now * 1000).toLocaleTimeString([], {hour12: false});
   renderCards(); renderGantt(); renderTable();
   if (!STATIC && !S.prefs.tour_seen && !render.toured) { render.toured = true; setTimeout(tour, 400); }
 }
@@ -96,7 +99,7 @@ function render() {
 // ---------------------------------------------------------------- GPU cards
 function renderCards() {
   const k = S.cores;
-  $("#coresum").textContent = `· cores: ${k.free} free of ${k.pool} (${k.used} given to jobs) · allowed GPUs: ${S.config.gpus}`;
+  $("#coresum").textContent = `CPU: ${k.used} of ${k.pool} cores given to jobs`;
   fill($("#cards"), S.gpus.map(c => {
     const pct = x => (100 * x / Math.max(1, c.total)).toFixed(1) + "%";
     const other = Math.max(0, c.total - c.free - c.ours_used - c.foreign_used);
@@ -106,15 +109,17 @@ function renderCards() {
         dot(j.user), `#${id} ${String(j.name).split(" ")[0]}${res ? " 🔒" : ""}`);
     });
     return h("div", {class: "card" + (c.allowed ? "" : " off"), title: c.allowed ? null : "Not in the allowed GPU set: gpuq does not use it"},
-      h("div", {class: "top"}, h("span", {class: "name", text: `GPU ${c.index}`}), h("span", {class: "small", text: `util ${c.util}%${c.allowed ? "" : " · not used"}`})),
-      h("div", {class: "meter", title: "blue: our jobs · light blue: reserved for ramping jobs · red: foreign processes · grey: other"},
+      h("div", {class: "top"}, h("span", {class: "name", text: `GPU ${c.index}`}),
+        h("span", {class: "free", title: `A new job can get ${fmtMem(c.avail)}. Free now: ${fmtMem(c.free)} of ${fmtMem(c.total)}; kept for running jobs that still grow: ${fmtMem(c.reserved)}`},
+          h("b", {text: c.allowed ? fmtMem(c.avail) : "not used"}), c.allowed ? " free" : "")),
+      h("div", {class: "meter", title: "blue: gpuq jobs · light blue: kept for running jobs that still grow · red: processes outside gpuq · grey: other"},
         h("span", {style: {width: pct(c.ours_used), background: "var(--ours)"}}),
         h("span", {style: {width: pct(c.reserved), background: "var(--res)"}}),
         h("span", {style: {width: pct(c.foreign_used), background: "var(--foreign)"}}),
         h("span", {style: {width: pct(other), background: "var(--blocked)"}})),
-      h("div", {class: "small", text: `${fmtMem(c.avail)} available · ${fmtMem(c.free)} free of ${fmtMem(c.total)} · reserved ${fmtMem(c.reserved)}`}),
-      h("div", {class: "jobchips"}, jobs.length ? jobs : h("span", {class: "small", text: "no gpuq jobs"})),
-      c.foreign.map(f => h("div", {class: "foreign", text: `foreign: ${f.user} pid ${f.pid} · ${fmtMem(f.mem)}`})));
+      h("div", {class: "jobchips"}, jobs.length ? jobs : h("span", {class: "small", text: "idle"}),
+        h("span", {class: "small util", title: "GPU load now", text: `${c.util}%`})),
+      c.foreign.map(f => h("div", {class: "foreign", title: "A process that does not use gpuq; gpuq leaves its memory alone", text: `outside gpuq: ${f.user} pid ${f.pid} · ${fmtMem(f.mem)}`})));
   }));
 }
 
@@ -388,8 +393,7 @@ function renderGantt() {
 }
 
 function renderLegend(bars) {
-  const keys = [["run", "running (solid = done so far)"], ["fc", "forecast"], ["done", "finished"], ["fail", "failed"],
-                ["res", "reserved GPU"], ["idle", "idle GPU"], ["mem", "memory used (strip)"], ["now", "now"]];
+  const keys = [["run", "running"], ["fc", "planned"], ["done", "finished"], ["fail", "failed"], ["now", "now"]];
   const users = [...new Set(bars.map(b => b.user))].sort((a, b) => (b === S.me.user) - (a === S.me.user) || a.localeCompare(b));
   fill($("#legend"),
     byUser() ? users.map(u => h("span", {class: "lu"}, dot(u), u + (u === S.me.user ? " (you)" : "")))
@@ -505,26 +509,61 @@ function fitView() {
 })();
 
 // ---------------------------------------------------------------- job table + drag
+const RECENT = 5;  // finished jobs shown before "show all"
+let showAll = false;
+function endKind(b) {  // how the end of a bar is known (the same rule as the terminal views)
+  if (b.service && (live(b) || b.state === "queued")) return "service";
+  if (live(b) && (b.end_src === "over" || b.end_src === "default" || b.reason === "over estimate")) return "unknown";
+  return b.end_src === "history" || b.end_src === "default" || (b.end_src == null && b.est) ? "estimate" : "known";
+}
+function waits(reason) {  // the scheduler's reason, as a person would say it
+  const [kind, what] = String(reason).split(": ");
+  if (kind === "wait" && /^after(-any)? /.test(what || "")) return "after #" + what.split(" ")[1];
+  if (kind === "wait") return "waits for " + (what === "GPU free" || what === "GPU" ? "a free GPU" : what);
+  if (kind === "trigger") return "waits for a " + what;
+  return reason;
+}
+function infoText(j, b, now) {  // what a user wants to know next about a job
+  const st = jobState(j), bits = [], today = new Date(now * 1000).toDateString();
+  const tm = t => new Date(t * 1000).toDateString() === today ? hhmm(t) : fmtT(t);
+  if ((st === "running" || st === "starting") && b.start != null && live(b)) {
+    const k = endKind(b);
+    bits.push(k === "unknown" ? "ends ?" : k === "service" ? "service (no end)" : `ends ${k === "estimate" ? "~" : ""}${tm(b.end)} (in ${fmtDur(b.end - now)})`);
+  } else if (st === "queued" || st === "trigger") {
+    if (b.state === "queued" && b.start) bits.push("starts ~" + tm(b.start));
+    if (j.reason) bits.push(waits(j.reason));
+  } else if (st === "held") bits.push("held");
+  else if (st === "done") bits.push("ended " + tm(j.end_ts));
+  else if (st === "failed") bits.push(j.reason || "failed");
+  if (j.prio) bits.push("prio " + j.prio);
+  return bits.join(" · ");
+}
 function renderTable() {
   const keep = filtered(), byBar = Object.fromEntries(S.bars.map(b => [b.id, b]));
   const order = {RUNNING: 0, STARTING: 0, ADMITTED: 0, PENDING: 1, HELD: 2, DONE: 3, FAILED: 3, CANCELLED: 3};
-  const rows = S.jobs.filter(keep).sort((a, b) => (order[a.state] ?? 3) - (order[b.state] ?? 3) || b.prio - a.prio || a.seq - b.seq || b.id - a.id);
+  const all = S.jobs.filter(keep).sort((a, b) => (order[a.state] ?? 3) - (order[b.state] ?? 3)
+    || (order[a.state] === 3 ? (b.end_ts || 0) - (a.end_ts || 0) : b.prio - a.prio || a.seq - b.seq) || b.id - a.id);
+  const searching = $("#search").value.trim() !== "";
+  const active = all.filter(j => order[j.state] !== 3), done = all.filter(j => order[j.state] === 3);
+  const rows = showAll || searching ? all : active.concat(done.filter(j => j.state !== "CANCELLED").slice(0, RECENT));
+  const hidden = all.length - rows.length;
   const trs = rows.map(j => {
-    const st = jobState(j), b = byBar[j.id] || {}, drag = !STATIC && QUEUED.has(j.state) && mine(j);
-    const mem = j.learning ? h("span", {title: "First run: memory is measured now", text: "learning"})
-      : (j.mode === "reserved" && !j.mem_mb ? "whole GPU" : fmtMem(j.mem_mb));
-    const tr = h("tr", {class: "row", data: {id: j.id, prio: j.prio}, draggable: drag ? "true" : null},
+    const st = jobState(j), b = byBar[j.id] || {}, drag = !STATIC && QUEUED.has(j.state) && mine(j), fin = order[j.state] === 3;
+    const asked = j.mode === "reserved" && !j.mem_mb ? "whole GPU" : fmtMem(j.mem_mb);
+    const used = Math.max(0, ...Object.values(j.used || {})) || j.peak_mb || 0;
+    const mem = fin && !j.start_ts ? "–" : j.learning ? h("span", {title: "First run: its memory is measured now", text: "learning"})
+      : h("span", {title: used ? "used / asked" : "asked", text: used && j.mem_mb ? (used / 1024).toFixed(1) + " / " + asked : asked});
+    const gpu = j.gpus || (fin ? "–" : j.gpu_ids ? "[" + j.gpu_ids + "]" : j.ngpus > 1 ? j.ngpus + " GPUs" : "any");
+    const time = j.start_ts ? fmtDur((j.end_ts || S.now) - j.start_ts) : "–";
+    const tr = h("tr", {class: "row" + (fin ? " fin" : "") + (mine(j) ? " mine" : ""), data: {id: j.id, prio: j.prio}, draggable: drag ? "true" : null},
       h("td", null, drag ? h("span", {class: "grip", title: "Drag to reorder (same priority only)", text: "⠿"}) : null),
-      h("td", {text: j.id}), h("td", null, dot(j.user), j.user),
-      h("td", {title: j.hidden ? "Command hidden: not your job" : j.cmd.join(" "), text: j.name + (j.service ? " (service)" : "")}),
-      h("td", null, h("span", {class: "state", style: {background: stateVar(st)}, text: st})), h("td", {text: j.prio}),
-      h("td", {text: j.mode === "reserved" ? "🔒 reserved" : "shareable"}),
-      h("td", null, mem, j.peak_mb ? " / " + fmtMem(j.peak_mb) : ""),
-      h("td", {text: j.gpus || (j.gpu_ids ? "[" + j.gpu_ids + "]" : j.ngpus + "×")}),
-      h("td", {title: j.cpus ? "cores " + j.cpus : "asks for " + j.cores + " cores", text: j.cpus ? j.cpus.split(",").length + " given" : j.cores}),
-      h("td", {text: fmtT(j.start_ts || b.start) + (!j.start_ts && b.start ? "*" : "")}),
-      h("td", {text: j.service && !j.end_ts ? "service" : fmtT(j.end_ts || b.end) + (!j.end_ts && b.end ? "*" : "")}),
-      h("td", {class: "reason", title: j.reason || "", text: j.reason || ""}));
+      h("td", {class: "num", text: j.id}),
+      h("td", null, h("span", {class: "state", style: {background: stateVar(st)}, text: st})),
+      h("td", {class: "jname", title: j.hidden ? "Command hidden: not your job" : j.cmd.join(" "), text: j.name + (j.service ? " (service)" : "")}),
+      h("td", null, dot(j.user), j.user),
+      h("td", {title: j.cpus ? "cores " + j.cpus : "asks for " + j.cores + " cores", text: gpu + (j.mode === "reserved" ? " 🔒" : "")}),
+      h("td", null, mem), h("td", {text: time}),
+      h("td", {class: "reason" + (st === "failed" ? " bad" : ""), title: j.reason || "", text: infoText(j, b, S.now)}));
     tr.addEventListener("click", () => showJob(j.id));
     if (drag) {
       tr.addEventListener("dragstart", e => { e.dataTransfer.setData("text/plain", String(j.id)); tr.style.opacity = .4; });
@@ -542,7 +581,11 @@ function renderTable() {
     });
     return tr;
   });
-  fill($("#jobs tbody"), trs.length ? trs : h("tr", null, h("td", {colspan: 13, class: "small emptyrow"}, "No jobs. Queue one with ", h("code", {text: "gpuq python train.py"}))));
+  const more = hidden > 0 || (showAll && !searching && done.length > RECENT) ? h("tr", null, h("td", {colspan: 9, class: "small morerow"},
+    h("button", {class: "link", text: showAll ? "Show only the active and the newest finished jobs" : `Show ${hidden} more finished jobs`,
+      on: {click: () => { showAll = !showAll; renderTable(); }}}))) : null;
+  fill($("#jobs tbody"), trs.length ? [trs, more] : h("tr", null, h("td", {colspan: 9, class: "emptyrow"},
+    h("b", {text: searching ? "No job matches the search." : "No jobs yet."}), searching ? null : [" Put gpuq in front of your command: ", h("code", {text: "gpuq python train.py"})])));
 }
 
 // ---------------------------------------------------------------- detail panel
@@ -570,10 +613,10 @@ async function showJob(id, quiet) {
     ["GPUs", d.gpus || (d.gpu_ids ? "pinned to " + d.gpu_ids : d.ngpus + " needed")],
     ["memory", (d.learning ? "learning (first run)" : fmtMem(d.mem_mb)) + (d.peak_mb ? " · peak " + fmtMem(d.peak_mb) : "")],
     ["cores", d.cpus || d.cores + (d.cores_flex ? " (flexible)" : "")],
-    ["after", [...d.after_ok, ...d.after_any.map(x => x + " (any end)")].join(", ") || "–"],
-    ["trigger", d.when_file || d.when_log || "–"], ["attempt", d.attempt + (d.attempt ? " (retried after OOM)" : "")],
+    ["after", [...d.after_ok, ...d.after_any.map(x => x + " (any end)")].join(", ")],
+    ["starts when", d.when_file || d.when_log], ["attempt", d.attempt ? d.attempt + " (retried after OOM)" : ""],
     ["times", `queued ${fmtT(d.submit_ts)} · start ${fmtT(d.start_ts)} · end ${d.service && !d.end_ts ? "service" : fmtT(d.end_ts)}`],
-    ["note", d.reason || "–"], ["log", d.log || "–"]];
+    ["note", d.reason], ["log", d.log]].filter(([, v]) => v);
   fill(p,
     h("div", {class: "rowhead"},
       h("div", null, h("h3", {text: `#${d.id} ${d.name}`}), h("span", {class: "state", id: "d_state", style: {background: stateVar(st)}, text: st}),
@@ -628,8 +671,8 @@ $("#s_save").addEventListener("click", async () => {
 
 // ---------------------------------------------------------------- tour
 const TOUR = [
-  ["#gpusec", "GPUs", "One card per GPU. The bar shows memory: blue = our jobs, light blue = memory kept for jobs that are still growing, red = processes outside gpuq."],
-  ["#jobsec", "The queue", "All jobs of all users. Click a row for details, the live log and the actions. Your own jobs have the buttons; other users' jobs are read-only and their commands are hidden."],
+  ["#gpusec", "GPUs", "One card per GPU, with the memory a new job can get. The bar: blue = gpuq jobs, light blue = memory kept for jobs that still grow, red = processes outside gpuq."],
+  ["#jobsec", "The queue", "The active jobs first, then the newest finished ones. Click a row for details, the live log and the actions. Your own jobs have the buttons; other users' jobs are read-only and their commands are hidden."],
   ["#jobsec", "Reorder", "Drag a queued job by its ⠿ handle to change its place within the same priority. To jump ahead of other priorities, open it and change the priority."],
   ["#ganttsec", "The timeline", "One lane per GPU: on top, its memory over time; below, the jobs, coloured by user. Running jobs are solid up to now; dashed bars are the forecast. The red line is now. Drag to pan, ctrl + wheel to zoom, hover a bar for details."]];
 function tour(i = 0) {

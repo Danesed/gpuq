@@ -11,8 +11,8 @@
 <header>
   <h1 title="gpuq: GPU job queue">gpuq</h1>
   <span class="chip" id="who" title="You, as the scheduler sees you">…</span>
-  <span class="chip" id="mode" title="System mode: one daemon for all users. Private mode: only your jobs.">…</span>
-  <span class="chip" id="clock" title="Time of the last update">…</span>
+  <span class="sum" id="sum"></span>
+  <span class="small" id="clock" title="Time of the last update">…</span>
   <span class="spacer"></span>
   <input id="search" placeholder="Search jobs…" title="Filter the job table and the Gantt by id, name, user or state" size="18">
   <label class="chip act" title="Show only your own jobs"><input type="checkbox" id="mine"> my jobs</label>
@@ -22,19 +22,18 @@
   <button id="tourbtn" class="act" title="Show the 4-step tour again">?</button>
 </header>
 <main>
-  <section id="gpusec"><h2>GPUs <span class="small" id="coresum"></span></h2><div id="cards"></div></section>
+  <section id="gpusec"><h2>GPUs <span class="hint" id="coresum"></span></h2><div id="cards"></div></section>
   <section id="ganttsec"><h2>Timeline
     <span class="seg" title="Window around now">
       <button data-win="1h" title="15 min back, 45 min ahead">1h</button><button data-win="6h" title="1.5 h back, 4.5 h ahead">6h</button><button data-win="24h" title="6 h back, 18 h ahead">24h</button><button data-win="3d" title="1 day back, 2 days ahead">3d</button><button data-win="fit" title="Fit all bars">fit</button></span>
-    <span class="hint">drag to pan · ctrl + wheel to zoom · double-click: 24h</span></h2>
+    <span class="hint" title="Drag to move in time. Ctrl + wheel to zoom. Double-click for 24 h. Hover a bar for details, click it to open the job.">drag to move · ctrl + wheel to zoom</span></h2>
     <div class="legend" id="legend"></div>
     <div id="ganttwrap"><svg id="gantt" width="100%" height="120"></svg></div></section>
-  <section id="jobsec"><h2>Jobs <span class="small">drag ⠿ to reorder your queued jobs (same priority) · click a row for details</span></h2>
+  <section id="jobsec"><h2>Jobs <span class="hint">click a job for its details and log · drag ⠿ to reorder your queued jobs</span></h2>
     <div class="scrollx"><table id="jobs"><thead><tr>
-      <th></th><th>ID</th><th>User</th><th>Name</th><th>State</th><th title="Higher runs first">Prio</th>
-      <th title="shareable: shares a GPU by memory · reserved: GPU alone">Mode</th>
-      <th title="Declared (or learned) peak / measured peak">Mem</th><th>GPUs</th><th>Cores</th>
-      <th>Start</th><th>End</th><th>Note</th></tr></thead><tbody></tbody></table></div></section>
+      <th></th><th>ID</th><th>State</th><th>Name</th><th>User</th>
+      <th title="The GPU it runs on. A lock: it has the GPU alone.">GPU</th>
+      <th title="GPU memory: used / asked">Mem</th><th title="Run time">Time</th><th>Info</th></tr></thead><tbody></tbody></table></div></section>
 </main>
 <aside id="detail"></aside>
 <div id="tip"></div><div id="toast"></div>

@@ -50,8 +50,10 @@ Then, every day:
 ```sh
 gpuq python train.py --lr 1e-4      # run it through the queue; behaves like the command
 gq run python train.py --lr 1e-4    # or: queue it and return at once (prints the job id)
+gq                                  # the GPUs and the jobs at a glance
+gq logs 12   /  gq show 12          # the log of job 12, and everything about it
 gq top                              # live view (or: gq ui for the web page)
-gq ls        /  gq logs 12          # your jobs, and the log of job 12
+gq help                             # the commands, by task
 gq run --shell 'make data && python train.py > out.txt'   # pipes, &&, globs: say --shell
 ```
 
@@ -193,6 +195,16 @@ at most 90 s, one at a time): what it starts in the background is stopped when i
 
 ## Views
 
+**`gq`** — the GPUs and the jobs at a glance: the memory a new job can get on each GPU, the
+running and queued jobs with their expected start or end, the newest finished ones, and what
+to type next. `gq ls` is the job list alone, `gq show ID` is one job, `gq help` lists the
+commands by task.
+
+![gq](docs/img/cli-home.png)
+
+AI agents and scripts: read [AGENTS.md](AGENTS.md) (the same text as `gq help agents`). The
+tables are for people; `gq ls --json`, `gq show ID --json` and `gq status --json` are for programs.
+
 **`gq top`** — a live terminal view. Arrow keys select a job. Keys: `h` hold/release,
 `c` cancel (asks first), `r` retry, `+`/`-` priority, `[` `]` move, `p` pin GPUs, `m` mode,
 `g` shared GPU set, `l` log, `/` search, `u` only my jobs, `q` quit. It works over ssh.
@@ -240,6 +252,10 @@ runs the first time; the `?` button shows it again.
 **`gq gantt`** — the timeline in the terminal, in colour (one colour per user; you are blue).
 Finished and running jobs use real times; queued jobs use a forecast (see
 [Forecast](#the-forecast)). The default window is 6 h back and 18 h ahead of now.
+
+![gq gantt](docs/img/cli-gantt.png)
+
+The same view as plain text (a pipe, or `--no-color`):
 
 ```
 gpuq gantt  Thu 10 Dec 13:10  ·  11:40 → 17:40              ● 14 running   ◌ 54 queued   ‖ 6 waiting
@@ -675,12 +691,13 @@ measured here (it needs root).
 | `gpuq [options] CMD…` | Queue a command and behave like it (output, exit code, signals). |
 | `gq run [options] CMD…` | Queue a command (`gq submit` is the same). Prints the id. |
 | `gq plan FILE [--chain]` | Queue all jobs of a `.toml`, `.yaml` or `.txt` plan. |
-| `gq help [COMMAND]`, `gpuq help` | All commands with one line each; with COMMAND, its options. A first word that is no gq command and no program on your PATH is refused, not queued. |
-| `gq ls [-a] [-m]` (or `gq list`) | List jobs (all / only mine). |
-| `gq show ID`, `gq logs ID [-n N]` | Details and history; the log. |
+| `gq`, `gq status [-v] [--json]` | The GPUs and the jobs at a glance. `-v`: the full GPU memory table (free, reserved, headroom, available). |
+| `gq help [COMMAND\|all\|agents]`, `gpuq help` | The commands by task; with COMMAND, its options; `all`: every command, one per line; `agents`: the guide for AI agents ([AGENTS.md](AGENTS.md)). A first word that is no gq command and no program on your PATH is refused, not queued. |
+| `gq ls [-a] [-m] [--json]` (or `gq list`) | List jobs (all / only mine). |
+| `gq show ID [-v] [--json]`, `gq logs ID [-n N]` | One job (`-v`: every stored field); the log. |
 | `gq cancel`, `hold`, `release`, `retry` ID… | Act on your jobs. |
 | `gq set ID [--prio] [--gpu-ids] [--mode] [--est]`, `gq move ID --before/--after ID` | Change queued jobs. |
-| `gq status`, `gq gantt`, `gq top`, `gq ui`, `gq events` | Views. |
+| `gq gantt`, `gq top`, `gq ui`, `gq events` | Views. |
 | `gq gpus [LIST]`, `gq cores [POOL] [--reserve SET]`, `gq headroom [SPEC]` | Shared settings. |
 | `gq details [owner\|all]` | Who sees other users' commands and folders (operators change it). |
 | `gq caps [--max-queued N] [--max-rows N] [--max-spec-mb N] [--max-user-prio N]` | Per-user caps that protect the daemon (operators change them). |

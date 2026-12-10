@@ -25,7 +25,7 @@ def test_reservation_blocks_over_admission(env):
     # nvidia-smi free = 85000 MiB, but A still needs 61440 - 10000 = 51440 MiB.
     assert env.job(b)["state"] == "PENDING"
     assert env.job(b)["reason"] == "wait: GPU memory"
-    assert "RESERVED" in env.gq("status")
+    assert "RESERVED" in env.gq("status", "-v")
     env.gq("cancel", a, "--grace", "2")
     env.set_app(0, ja["pid"], 0)
     assert env.wait_state(s, b, "RUNNING")["gpus"] == "0"
@@ -119,6 +119,7 @@ def test_require_idle_waits_for_foreign_process(env):
     s = env.sched()
     s.tick()
     assert env.job(plain)["state"] == "RUNNING"   # foreign process allowed by default
+    assert "foreign: pid 999999" in env.gq("status", "-v")
     assert "foreign: pid 999999" in env.gq("status")
     env.gq("cancel", plain, "--grace", "2")
     idle = env.submit("--mode", "reserved", "--require-idle", "--cores", "0", "--",

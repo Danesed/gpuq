@@ -4,6 +4,7 @@ Run `gq -h` or `gq <command> -h` for help."""
 import argparse
 import datetime as dt
 import fcntl
+import json
 import os
 import shutil
 import signal
@@ -11,7 +12,7 @@ import subprocess
 import sys
 import time
 
-from . import api, gantt, gpu, sched, store, upgrade
+from . import api, gantt, gpu, sched, store, upgrade, view
 from .ops import UserError
 from .store import clean, fmt_dur, fmt_mem
 
@@ -24,7 +25,7 @@ the 3 commands to remember:
   gq top                              live view in the terminal (or: gq ui)
   gq ls                               your queue; gq logs ID shows a log
 
-all commands: gq help    more: gq examples, gq init, gq doctor
+plain gq shows the GPUs and your jobs.  all commands: gq help
 """
 
 
@@ -82,28 +83,32 @@ def mem_col(r):
     return m + (f"/{fmt_mem(r['peak_mb'])}" if r["peak_mb"] else "")
 
 
+def emit_json(obj):
+    """--json: the data as the daemon gave it (for scripts and agents)."""
+    print(json.dumps(obj, indent=1, sort_keys=True, default=str))
+
+
 def cmd_ls(a):
     rows = api.call("jobs", all=a.all)
     me = os.getuid()
     if a.mine:
         rows = [r for r in rows if r["uid"] == me]
+    if a.json:
+        return emit_json(rows)
     if not rows:
-        print("no jobs. Start one with: gq run python train.py")
+        print("no jobs. Start one with: gpuq python train.py   (or: gq run python train.py)")
         return
-    print(f"{'ID':>4}  {'USER':<10} {'STATE':<9} {'PRIO':>4}  {'NAME':<24} {'MODE':<9} "
-          f"{'MEM/PEAK':>11} {'GPUS':<7} {'CORES':<12} {'TIME':>8}  REASON")
-    for r in rows:
-        gp = r["gpus"] or (f"[{r['gpu_ids']}]" if r["gpu_ids"] else f"{r['ngpus']}x")
-        n = len(r["cpus"].split(",")) if r["cpus"] else r["cores"]
-        cores = f"{n}" + ("~" if r["cores_flex"] else "") + (" given" if r["cpus"] else "")
-        print(clean(f"{r['id']:>4}  {r['user'][:10]:<10} {r['state']:<9} {r['prio']:>4}  "
-                    f"{r['name'][:24]:<24} {r['mode']:<9} {mem_col(r):>11} {gp:<7} "
-                    f"{cores[:12]:<12} {runtime(r):>8}  {r['reason'] or ''}"))
+    print(view.listing(rows, api.call("snapshot"), a.all))
 
 
 def cmd_show(a):
     r = api.call("job_detail", id=a.id)
+    if a.json:
+        return emit_json(r)
     evs = r.pop("events")
+    if not a.verbose:
+        print(view.detail(r, evs, time.time()))
+        return
     r["cmd"] = " ".join(r["cmd"]) if not r.get("hidden") else "(hidden: not your job)"
     for k in ("submit_ts", "admit_ts", "start_ts", "end_ts"):
         if r[k]:
@@ -207,6 +212,11 @@ def cmd_caps(a):
 
 def cmd_status(a):
     s = api.call("snapshot")
+    if a.json:
+        return emit_json({k: s[k] for k in ("now", "me", "config", "gpus", "cores", "jobs")})
+    if not a.verbose:
+        print(view.home(s))
+        return
     print(f"mode: {s['me']['mode']}   allowed GPUs: {s['config']['gpus']}")
     print(f"{'GPU':>3} {'USE':<4} {'TOTAL':>7} {'FREE':>7} {'RESERVED':>8} {'HEADROOM':>8} "
           f"{'AVAIL':>7} {'UTIL':>4}  JOBS / FOREIGN")
@@ -499,9 +509,13 @@ def parser():
     s = sub.add_parser("ls", aliases=["list"], help="list jobs (active + last hour)")
     s.add_argument("-a", "--all", action="store_true", help="all jobs")
     s.add_argument("-m", "--mine", action="store_true", help="only my jobs")
-    for name in ("show", "logs"):
-        s = sub.add_parser(name, help=f"{name} of one job")
-        s.add_argument("id", type=int)
+    s.add_argument("--json", action="store_true", help="JSON, for scripts and agents")
+    s = sub.add_parser("show", help="one job: command, GPU, times, log files")
+    s.add_argument("id", type=int)
+    s.add_argument("-v", "--verbose", action="store_true", help="every field, as stored")
+    s.add_argument("--json", action="store_true", help="JSON, for scripts and agents")
+    s = sub.add_parser("logs", help="the log of one job")
+    s.add_argument("id", type=int)
     s.add_argument("-n", type=int, default=0, help="last N lines")
     s = sub.add_parser("cancel", help="cancel your jobs (kills only their process group)")
     s.add_argument("ids", nargs="+")
@@ -541,7 +555,10 @@ def parser():
                    "oldest finished ones give way (5000)")
     s.add_argument("--max-events", type=int, help="events kept per user; a user's events "
                    "never push out another user's (10000)")
-    sub.add_parser("status", help="GPUs: memory, reservations, jobs, foreign processes")
+    s = sub.add_parser("status", help="GPUs and jobs at a glance (the same as plain gq)")
+    s.add_argument("-v", "--verbose", action="store_true",
+                   help="the full GPU memory table: free, reserved, headroom, available")
+    s.add_argument("--json", action="store_true", help="JSON, for scripts and agents")
     s = sub.add_parser("gantt", help="Gantt chart of past, running and queued jobs")
     s.add_argument("--gpus", action="append", help="only these GPUs")
     s.add_argument("--state", help="e.g. running,queued")
@@ -592,13 +609,63 @@ def parser():
                                                   if os.environ.get("GPUQ_TICK") else None),
                    help="fixed tick in seconds (default: adaptive)")
     upgrade.add_parsers(sub)
-    sub.add_parser("help", help="all commands (gq help COMMAND: its options)"
+    sub.add_parser("help", help="this guide (gq help COMMAND, gq help all, gq help agents)"
                    ).add_argument("topic", nargs="?")
     return p
 
 
+# The guide of `gq help`: what people type, by task. Every gq command must be
+# in it (tests/test_help.py); the rare server settings are one line.
+GUIDE = (
+    ("Start a job", (
+        ("gpuq CMD ...", "put gpuq in front of your command: it waits for a GPU, then behaves like CMD"),
+        ("gq run CMD ...", "queue CMD and return at once (prints the job id)"),
+        ("gq plan FILE", "queue many jobs from a file (.toml, .yaml, .txt)"))),
+    ("Look", (
+        ("gq", "GPUs and jobs at a glance (also: gq status)"),
+        ("gq ls", "the job list (-a: all, -m: only mine)"),
+        ("gq show ID", "one job: command, GPU, times, log files"),
+        ("gq logs ID", "the log of a job (-n 50: the last 50 lines)"),
+        ("gq gantt", "timeline: past, running and planned jobs (--watch: live)"),
+        ("gq top", "live view with keys (gq ui: the same in the browser)"))),
+    ("Change a job", (
+        ("gq cancel ID ...", "stop your jobs"),
+        ("gq hold ID ...", "keep queued jobs from starting (undo: gq release ID)"),
+        ("gq retry ID ...", "queue a copy of finished jobs"),
+        ("gq set ID --prio N", "change a queued job (also --gpu-ids, --mode, --est)"),
+        ("gq move ID --before ID", "reorder the queue (or --after ID)"))),
+    ("Set up and learn", (
+        ("gq init", "first-time setup, 1 minute"),
+        ("gq examples", "copy-paste recipes: chains, sweeps, timing runs"),
+        ("gq notify --cmd CMD", "run CMD when one of your jobs ends (or --url)"),
+        ("gq doctor", "check that everything works"),
+        ("gq version", "installed version, and the newest on GitHub"))),
+)
+ADMIN = ("gpus", "headroom", "cores", "details", "caps", "events", "serve", "upgrade")
+MORE = ("gq help COMMAND   the options of one command (gq help gpuq: the options of the prefix)",
+        "gq help all       every command, one per line",
+        "gq help agents    the short guide for AI agents and scripts")
+
+
+def guide_text(color=None):
+    """`gq help`: the commands by task, with what to type."""
+    mode = gantt.color_mode(color)
+    bold = (lambda t: f"\x1b[1m{t}\x1b[0m") if mode else (lambda t: t)
+    grey = (lambda t: f"\x1b[38;5;245m{t}\x1b[0m") if mode else (lambda t: t)
+    wid = max(len(u) for _, rows in GUIDE for u, _ in rows) + 3
+    out = [bold("gpuq") + grey(" · a small GPU job queue: you think about experiments, not queues"), ""]
+    for title, rows in GUIDE:
+        out.append(bold(title))
+        out += [f"  {u:<{wid}}" + grey(h) for u, h in rows]
+        out.append("")
+    out += [bold("Server settings") + grey(" (operators)"),
+            "  gq " + " · gq ".join(ADMIN), "", bold("More help")]
+    out += ["  " + m[:18] + grey(m[18:]) for m in MORE]
+    return "\n".join(out)
+
+
 def help_text():
-    """All commands with one line each: the answer to gq help and gpuq help."""
+    """Every command with one line each: gq help all."""
     choices = parser()._subparsers._group_actions[0]._choices_actions
     width = max(len(c.dest) for c in choices) + 2
     lines = ["gpuq: put it in front of your usual command (the job behaves like it)",
@@ -615,10 +682,26 @@ def cmd_help(a):
         choices = parser()._subparsers._group_actions[0].choices
         if a.topic in ("gpuq", "prefix"):
             return prefix_parser().print_help()
+        if a.topic == "all":
+            return print(help_text())
+        if a.topic in ("agents", "agent"):
+            from . import onboard
+            return print(onboard.AGENTS)
         if a.topic not in choices:
             raise UserError(f"no command {a.topic!r}. All commands: gq help")
         return choices[a.topic].print_help()
-    print(help_text())
+    print(guide_text())
+
+
+def home():
+    """Plain `gq`: the queue at a glance; the guide when no queue answers."""
+    try:
+        snap = api.call("snapshot")
+    except (UserError, store.StateError, OSError) as e:
+        print(guide_text() + f"\n\ngq: {e}")
+        return 1
+    print(view.home(snap))
+    return 0
 
 
 def is_prefix(argv, prog="gq"):
@@ -645,9 +728,11 @@ def main(argv=None, name=None):
     name = name or os.path.basename(sys.argv[0] or "")
     prog = "gq"
     try:
-        if argv in (["help"], []):
-            print(help_text())
+        if argv in (["help"], ["-h"], ["--help"]) or (not argv and name == "gpuq"):
+            print(guide_text())
             return 0
+        if not argv:
+            return home()
         if is_prefix(argv, "gpuq" if name == "gpuq" else "gq"):
             prog = "gpuq"
             from . import proxy
