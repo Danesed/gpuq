@@ -154,7 +154,7 @@ def job_table(g, rows, bars, now, me, mode, sel=None):
         if on:
             g.text(ln, 0, "▸ " + " " * (g.w - 2), S(fg=ACCENT if mode else None, bg=bg, bold=True))
         for i in range(n):
-            style = S(dim=faint, bg=bg)
+            style = S(fg=GREY if faint else None, bg=bg)
             if i == 1 and mode:
                 style = S(fg=STATE_RGB.get(st, GREY), bold=st in LIVE, dim=faint, bg=bg)
             elif i == 2 and not faint and r["user"] == me:

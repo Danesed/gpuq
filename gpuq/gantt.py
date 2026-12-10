@@ -186,7 +186,7 @@ WINDOWS = {"1h": (900, 2700), "6h": (5400, 16200), "24h": (21600, 64800),
 RED, GREEN, YELLOW = (224, 108, 117), (152, 195, 121), (229, 192, 123)
 BLUE, MAGENTA, CYAN = (97, 175, 239), (198, 120, 221), (86, 182, 194)
 ORANGE, FG, BG = (209, 154, 102), (205, 214, 223), (26, 29, 35)
-GREY = (127, 132, 142)  # printed as dim
+GREY = (150, 156, 168)  # secondary text: contrast >= 6 on the dark background, never dim
 ANSI = {RED: 31, GREEN: 32, YELLOW: 33, BLUE: 34, MAGENTA: 35, CYAN: 36}
 PALETTE = [BLUE, MAGENTA, CYAN, YELLOW, GREEN, ORANGE, RED, (171, 178, 191)]
 NOWC, INK = RED, BG
@@ -208,19 +208,47 @@ def color_mode(color=None):
     return "true" if ct in ("truecolor", "24bit") else "256"
 
 
+_LEVELS = (0, 95, 135, 175, 215, 255)
+_X256 = [(16 + 36 * i + 6 * j + k, (_LEVELS[i], _LEVELS[j], _LEVELS[k]))
+         for i in range(6) for j in range(6) for k in range(6)] + \
+        [(232 + i, (8 + 10 * i,) * 3) for i in range(24)]
+
+
 def _x256(rgb):
-    r, g, b = (round(c / 255 * 5) for c in rgb)
-    return 16 + 36 * r + 6 * g + b
+    """The nearest xterm-256 colour (cube or grey ramp), so dark stays dark."""
+    return min(_X256, key=lambda e: sum((a - b) ** 2 for a, b in zip(e[1], rgb)))[0]
+
+
+def _lum(rgb):
+    """Relative luminance (WCAG 2)."""
+    c = [v / 255 for v in rgb]
+    c = [v / 12.92 if v <= 0.03928 else ((v + 0.055) / 1.055) ** 2.4 for v in c]
+    return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+
+
+def contrast(a, b):
+    la, lb = sorted((_lum(a), _lum(b)))
+    return (lb + 0.05) / (la + 0.05)
+
+
+def ink_on(bg, fg=None):
+    """Text colour on bg: fg if it reads well (contrast >= 4.5), else black or white."""
+    if fg is not None and fg != GREY and contrast(fg, bg) >= 4.5:
+        return fg
+    return (0, 0, 0) if contrast((0, 0, 0), bg) >= contrast((255, 255, 255), bg) else (255, 255, 255)
 
 
 def _sgr(st, mode):
-    """Style (fg, bg, bold, dim) -> escape sequence."""
+    """Style (fg, bg, bold, dim) -> escape sequence. Text on a background always gets
+    maximum contrast: never dim, never a terminal-theme colour, black or white if needed."""
     fg, bg, bold, dim = st
-    codes = ["0"] + (["1"] if bold else []) + (["2"] if dim or fg == GREY else [])
+    if bg is not None:
+        fg, dim = ink_on(bg, fg), False
+    codes = ["0"] + (["1"] if bold else [])   # no dim (2): it lowers contrast
     for base, rgb in ((38, fg), (48, bg)):
-        if rgb in ANSI:
+        if rgb in ANSI and bg is None:
             codes.append(str(ANSI[rgb] + base - 38))
-        elif rgb and not (base == 38 and rgb == GREY):
+        elif rgb:
             codes.append(f"{base};2;{rgb[0]};{rgb[1]};{rgb[2]}" if mode == "true"
                          else f"{base};5;{_x256(rgb)}")
     return "\x1b[" + ";".join(codes) + "m"
@@ -315,9 +343,13 @@ def meter(p, n=10):
     return "█" * k + "░" * (n - k)
 
 
-def spark(values, top=100):
-    """A sparkline of values (0..top): ▁ to █."""
-    return "".join(SPARK[1 + min(7, int(max(0, v) * 7 // max(1, top)))] for v in values)
+SPARK_W = 12  # samples in a GPU sparkline: fixed width from the first sample
+
+
+def spark(values, top=100, width=None):
+    """A sparkline of values (0..top): ▁ to █; left-padded with blanks to width."""
+    s = "".join(SPARK[1 + min(7, int(max(0, v) * 7 // max(1, top)))] for v in values)
+    return s.rjust(width) if width else s
 
 
 def header(g, name, meta="", mode=None):
@@ -701,8 +733,8 @@ def gpu_head(g, lane, c, mode, extra="", x0=0):
         m = used * 100 // tot
         x = g.text(ln, x, "  util ", dim)
         x = g.text(ln, x, f"{meter(u)} {u:>3}%", S(fg=level_rgb(u)) if on else dim)
-        if c.get("spark"):
-            x = g.text(ln, x, " " + spark(c["spark"]), S(fg=level_rgb(u)) if on else dim)
+        if c.get("spark") is not None:
+            x = g.text(ln, x, " " + spark(c["spark"][-SPARK_W:], width=SPARK_W), S(fg=level_rgb(u)) if on else dim)
         x = g.text(ln, x, "   mem ", dim)
         x = g.text(ln, x, meter(m), S(fg=level_rgb(m)) if on else dim)
         x = g.text(ln, x, f" {used / 1024:.0f}/{tot / 1024:.0f}G", PLAIN if on else dim)

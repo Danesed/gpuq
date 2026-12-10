@@ -231,3 +231,21 @@ def test_term_watch_redraws_and_ends_on_ctrl_c(env, monkeypatch, capsys):
     cli.main(["gantt", "--watch", "--width", "100", "--window", "6h"])
     out = capsys.readouterr().out
     assert out.count("gpuq gantt") == 2 and calls == [5.0, 5.0]
+
+
+def test_text_on_bars_has_max_contrast_and_spark_is_fixed_width():
+    from gpuq import gantt as gt
+    bgs = [c for c in gt.PALETTE] + [gt.shade(c, f) for c in gt.PALETTE for f in (.16, .24, .42)]
+    for bg in bgs:
+        for fg in (gt.INK, gt.GREY, (245, 245, 250), (200, 200, 205), None) + tuple(gt.PALETTE):
+            assert gt.contrast(gt.ink_on(bg, fg), bg) >= 4.5, (fg, bg)
+        seq = gt._sgr(gt.S(fg=gt.GREY, bg=bg, dim=True), "256")
+        assert ";2;" not in seq.split("m")[0].split("[")[1][:4] and "[0;2" not in seq   # never dim on a bar
+        assert "44" not in seq.split(";")                                           # no theme colour as bg
+    assert len(gt.spark([50], width=gt.SPARK_W)) == gt.SPARK_W
+
+
+def test_x256_keeps_dark_text_dark():
+    from gpuq import gantt as gt
+    assert gt._x256(gt.INK) in (16, 233, 234, 235)
+    assert gt._x256((0, 0, 0)) == 16 and gt._x256((255, 255, 255)) == 231

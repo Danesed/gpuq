@@ -276,7 +276,7 @@ def test_top_gpu_tree_and_sparkline():
                 bars=[], cores=dict(pool=32, used=8, free=24), config=dict(gpus="all"))
     lines, _ = tui.frame(snap, width=120, height=40, hist={0: [0, 50, 100]}, timeline=False)
     gpu = next(t for t in lines if t.startswith("  GPU 0"))
-    assert "util ████████░░  85% ▁▄█" in gpu and "mem █████░░░░░ 55/94G" in gpu
+    assert "util ████████░░  85%          ▁▄█   mem █████░░░░░ 55/94G" in gpu   # sparkline: fixed width 12
     job_ln, proc_ln = lines[lines.index(gpu) + 1], lines[lines.index(gpu) + 2]
     assert job_ln.startswith("      ├─ ") and job_ln.split()[1:6] == \
         ["#6", "alice", "32.0/40.0G", "1h15m", "train"]

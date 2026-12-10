@@ -206,7 +206,7 @@ def _loop(fd, out, cooked):
             try:
                 snap, last = api.call("snapshot"), time.time()
                 for c in snap["gpus"]:
-                    hist[c["index"]] = (hist.get(c["index"], []) + [c["util"]])[-12:]
+                    hist[c["index"]] = (hist.get(c["index"], []) + [c["util"]])[-gantt.SPARK_W:]
             except UserError as e:
                 msg, last = str(e), time.time()
         size = shutil.get_terminal_size((120, 40))
