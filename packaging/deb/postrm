@@ -1,0 +1,21 @@
+#!/bin/sh
+set -e
+if [ "$1" = remove ]; then
+  rm -f /etc/gpuq/system
+  # The commands that install.sh wrote before the package came.
+  for f in /usr/local/bin/gq /usr/local/bin/gpuq; do
+    if grep -qs '^exec /usr/bin/python3 -I /opt/gpuq/bin/' "$f"; then rm -f "$f"; fi
+  done
+  # Commands and environments of the jobs, which may hold tokens: without the
+  # daemon nothing would delete them. The history stays until a purge.
+  rm -rf /var/lib/gpuq/specs /var/lib/gpuq/launch /var/lib/gpuq/helper
+fi
+if [ "$1" = purge ]; then
+  rm -rf /var/lib/gpuq
+  if getent group gpuq >/dev/null; then groupdel gpuq || true; fi
+  if [ -x /usr/bin/deb-systemd-helper ]; then deb-systemd-helper purge gpuq.service >/dev/null || true; fi
+fi
+if [ "$1" = remove ] || [ "$1" = purge ]; then
+  if [ -d /etc/gpuq ]; then rmdir --ignore-fail-on-non-empty /etc/gpuq; fi
+  if [ -d /run/systemd/system ]; then systemctl --system daemon-reload >/dev/null || true; fi
+fi

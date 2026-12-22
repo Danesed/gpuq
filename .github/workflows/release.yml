@@ -1,0 +1,30 @@
+# A tag vX.Y.Z publishes the release X.Y.Z with its Debian package.
+name: release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  deb:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build
+        run: |
+          packaging/build-deb.sh
+          test -f "dist/gpuq_${GITHUB_REF_NAME#v}_all.deb"   # the tag is the version of the code
+      - name: Install it and run it
+        run: |
+          sudo apt-get install -y "./dist/gpuq_${GITHUB_REF_NAME#v}_all.deb"
+          for i in $(seq 20); do gq ls && break; sleep 0.5; done
+          systemctl is-active gpuq
+          gq version --offline | tee /dev/stderr | grep -q "commit ${GITHUB_SHA:0:10}"
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mv dist/gpuq_*_all.deb gpuq_all.deb
+          sha256sum gpuq_all.deb > SHA256SUMS
+          awk -v v="## ${GITHUB_REF_NAME#v}" '$0 == v {on = 1; next} /^## / {on = 0} on' CHANGELOG.md > notes.md
+          gh release create "$GITHUB_REF_NAME" gpuq_all.deb SHA256SUMS --title "gpuq ${GITHUB_REF_NAME#v}" --notes-file notes.md

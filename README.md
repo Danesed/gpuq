@@ -604,8 +604,25 @@ square of the queue); later ones are listed as "not in the forecast".
 ## Install (system mode)
 
 System mode is the recommended setup: one daemon, run by systemd, for all users.
-The admin runs, once (the source must be in a folder that only root can change, so clone it
-as root):
+
+**Debian and Ubuntu: the package** (tested on Ubuntu 22.04 and 24.04 and on Debian 12):
+
+```sh
+curl -fLO https://github.com/Danesed/gpuq/releases/latest/download/gpuq_all.deb
+sudo apt install ./gpuq_all.deb
+sudo usermod -aG gpuq alice     # optional: alice may change the shared GPUs and cores
+gq gpus 1,2,3                   # as root or an operator
+```
+
+The same two commands upgrade it later. `sudo apt remove gpuq` removes it: running jobs go on,
+queued jobs are dropped, the history stays until `sudo apt purge gpuq`. The package also takes
+over an install made by `install.sh`, with its queue. It puts the same files in the same places
+as `install.sh`, except the commands (`/usr/bin`) and the unit (`/usr/lib/systemd/system`).
+Each [release](https://github.com/Danesed/gpuq/releases) has its checksum in `SHA256SUMS`;
+`packaging/build-deb.sh` builds the package from the source.
+
+**Any distribution with systemd 248 or newer: `install.sh`.** The admin runs, once (the source
+must be in a folder that only root can change, so clone it as root):
 
 ```sh
 sudo git clone --depth 1 https://github.com/Danesed/gpuq /root/gpuq-src
@@ -657,7 +674,8 @@ Users need nothing else: `gpuq CMD`, or `gq run …`. `gq doctor` shows which mo
 
 ## Upgrade
 
-One command, as root, installs the newest version from GitHub:
+With the package: install the new one, as [above](#install-system-mode) (`gq upgrade` refuses
+and says so). With `install.sh`: one command, as root, installs the newest version from GitHub:
 
 ```sh
 gq version                      # what is installed, and whether GitHub has a newer commit
@@ -683,10 +701,10 @@ What `sudo gq upgrade` does:
 
 3. On `y` it runs the fetched copy's `install.sh`, then deletes the folder.
 
-**Running jobs go on.** `install.sh` stops and starts only the daemon. Each job is a systemd
+**No job is lost.** Both ways stop and start only the daemon. Each running job is a systemd
 unit of its own, outside the daemon's unit, so it keeps running; the new daemon finds it
-again at start (and reads the exit code of a job that ended in between). Queued jobs wait a
-few seconds longer.
+again at start (and reads the exit code of a job that ended in between). Queued and held jobs
+keep their order, priority and dependencies, and wait a few seconds longer.
 
 Options: `--ref TAG`, `--ref BRANCH` or `--ref FULL_COMMIT_HASH` (default `main`) installs
 that version, also an older one (to go back); `--yes` does not ask (for scripts); `--force`
@@ -704,6 +722,10 @@ network: one line says so, nothing fails). `gq version --offline` does not ask. 
 gq command uses the network.
 
 ## Private mode (one user, no root)
+
+Install the commands for yourself, for example with
+`uv tool install git+https://github.com/Danesed/gpuq` (or `pipx install …`). Not
+`pip install gpuq`: on PyPI that name belongs to another project.
 
 Without the system install, `gq` and `gpuq` work for **one user**: your own queue in
 `~/.gpuq` (it must be yours, mode 0700), and your own small scheduler, which `gq run` and
@@ -804,7 +826,7 @@ Checked against each tool's own documentation (December 2026).
 | | gpuq | [Slurm](https://slurm.schedmd.com/) | [task-spooler (GPU fork)](https://github.com/justanhduc/task-spooler) | [simple_gpu_scheduler](https://github.com/ExpectationMax/simple_gpu_scheduler) |
 |---|---|---|---|---|
 | Target | one server, several users | clusters | one user's queue | one user's queue |
-| Install | `install.sh` (root), or nothing for one user (private mode) | admin; controller and node daemons | build from source | `pip install` |
+| Install | `.deb` package or `install.sh` (root); no root for one user (private mode) | admin; controller and node daemons | build from source | `pip install` |
 | GPU choice | by real free memory, best fit | by GRES count ([gres](https://slurm.schedmd.com/gres.html)) | GPUs above a free-memory share (`--set_gpu_free_perc`, default 90 %) | from a fixed GPU id list (`--gpus`) |
 | Several jobs on one GPU | yes, packed by memory, with reservations for growing jobs | yes, with Sharding or MPS; memory is not limited by default ([gres](https://slurm.schedmd.com/gres.html)) | not documented | not documented |
 | Sees processes outside the scheduler | yes (driver memory) | not documented | uses free memory | no |
@@ -859,7 +881,7 @@ shared GPU server where people want to queue experiments with no setup.
   buffer their output. stdout and stderr are copied separately, so their order between the
   two streams can differ from a direct run. stdin is `/dev/null`, and the job has no
   controlling terminal, so there is no shell job control: Ctrl-Z (SIGTSTP), `fg` and `bg` do
-  not reach it (use `gq signal`). The `nohup` prefix opens `/dev/null` for writing as stdin,
+  not reach it. The `nohup` prefix opens `/dev/null` for writing as stdin,
   exactly as GNU nohup does ("to ensure any read evokes an error", coreutils `src/nohup.c`).
 - A job that ended with no live process never stays RUNNING: gq cancel (owner or operator)
   marks it CANCELLED when nothing is left to signal, also after a daemon restart.

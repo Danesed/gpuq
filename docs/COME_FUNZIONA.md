@@ -426,13 +426,34 @@ processi figli (`nvidia-smi`, helper):
 
 ## Installazione (modalità sistema)
 
-È la configurazione consigliata: un demone systemd per tutti. L'admin lancia una volta:
+È la configurazione consigliata: un demone systemd per tutti.
+
+**Debian e Ubuntu: il pacchetto** (provato su Ubuntu 22.04 e 24.04 e su Debian 12):
+
+```sh
+curl -fLO https://github.com/Danesed/gpuq/releases/latest/download/gpuq_all.deb
+sudo apt install ./gpuq_all.deb
+sudo usermod -aG gpuq alice     # facoltativo: alice può cambiare GPU e core condivisi
+```
+
+Gli stessi due comandi servono poi per aggiornare. `sudo apt remove gpuq` lo toglie: i job in
+corso continuano, quelli in coda si perdono, la storia resta fino a `sudo apt purge gpuq`. Il
+pacchetto subentra anche a un'installazione fatta con `install.sh`, coda compresa.
+
+**Ogni distribuzione con systemd 248 o più recente: `install.sh`.** L'admin lancia una volta:
 
 ```sh
 sudo ./install.sh --dry-run     # mostra ogni passo, non cambia niente
 sudo ./install.sh
 sudo usermod -aG gpuq alice     # facoltativo: alice può cambiare GPU e core condivisi
 ```
+
+Poi si aggiorna con `sudo gq upgrade` (`--dry-run` mostra solo che cosa cambierebbe); con il
+pacchetto `gq upgrade` rifiuta e dice che cosa fare.
+
+**Un aggiornamento non perde job.** Si ferma e riparte solo il demone, per pochi secondi. I job
+in corso sono unit systemd a parte: continuano, e il nuovo demone li ritrova. Quelli in coda e
+in hold tengono ordine, priorità e dipendenze.
 
 **A cosa serve root, e a nient'altro:** ad avviare ogni job come l'utente che l'ha inviato (un
 wrapper fisso, avviato con un ambiente fisso, applica i limiti di `limits.conf` dell'utente e
@@ -523,7 +544,7 @@ notifiche, tema della UI, e se hai già visto il tour. La storia appresa è per 
   ammessa, meno l'headroom) è rifiutato all'invio.
 - Niente terminale (pty): il job scrive su file, quindi colori e barre di avanzamento possono
   mancare. stdin è `/dev/null` e non c'è controllo dei job della shell: Ctrl-Z (SIGTSTP),
-  `fg` e `bg` non lo raggiungono (usa `gq signal`).
+  `fg` e `bg` non lo raggiungono.
 - Un job finito senza processi vivi non resta mai RUNNING: `gq cancel` (proprietario o
   operatore) lo segna CANCELLED se non c'è più niente da segnalare, anche dopo un riavvio.
 - Porte e picchi di memoria: controlli "al meglio" (vedi il README, Limits).

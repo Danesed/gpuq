@@ -73,5 +73,7 @@ Wait for jobs without tokens: one command, in the background, not a chat loop.
 ## Errors
 
 A refused command prints one line `gq: reason` on stderr and exits with 1.
+"the gpuq system daemon does not answer": it may be restarting (an upgrade takes seconds, and
+no job is lost). Try again after 10 s, then tell the user. Never start the job without gpuq.
 `gq doctor` checks the setup. `gq help` lists the commands; `gq help CMD` its options.
 

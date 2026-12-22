@@ -133,6 +133,13 @@ what the admin did by hand before: copy the source into a root-only folder, then
   jobs start a few seconds later than they would have.
 - `install.sh` writes `/opt/gpuq/VERSION` (version, commit, date). It reads the commit from the
   source's `.git` files without running git, so no setting in the source runs.
+- **The Debian package.** Its maintainer scripts (`packaging/deb/`) run as root and do what
+  `install.sh` does; every file in it belongs to root. GitHub Actions builds it from the tag
+  (`.github/workflows/release.yml`), and it is not signed: `SHA256SUMS` in the same release
+  shows a broken download, not a stolen account. The trust is in the repository, as above; to
+  avoid it, build the package from a commit you reviewed (`packaging/build-deb.sh`). Its
+  VERSION file says `package=deb`; `gq upgrade`, `install.sh` and `uninstall.sh` then refuse,
+  so nothing changes the package's files behind dpkg's back.
 - `gq version` (any user) shows that file. It also asks GitHub for the commit of `main`
   (`git ls-remote`, no code fetched, 5 s timeout, the answer cached for 6 h in
   `~/.cache/gpuq/upstream.json`); a failure is one line of output, never an error. No other

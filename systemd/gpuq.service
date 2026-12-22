@@ -1,4 +1,4 @@
-# gpuq system daemon (system mode). Installed by install.sh.
+# gpuq system daemon (system mode). Installed by install.sh or the Debian package.
 # Root is used only to: start each job as the user who submitted it, as its
 # own transient systemd service in user-UID.slice (systemd-run; the wrapper in
 # it, started by absolute path with the manager's clean environment, sets the

@@ -1,0 +1,15 @@
+Package: gpuq
+Version: @VERSION@
+Section: admin
+Priority: optional
+Architecture: all
+Depends: python3 (>= 3.9), systemd (>= 248), init-system-helpers, passwd
+Suggests: python3-yaml, python3-matplotlib
+Installed-Size: @SIZE@
+Maintainer: Danesed <Danesed@users.noreply.github.com>
+Homepage: https://github.com/Danesed/gpuq
+Description: small GPU job queue for one multi-GPU server
+ Put gpuq in front of a command: it waits in the queue and then runs on a GPU
+ with room for it, with the same output and exit code. One root daemon serves
+ all the users of the server; each job runs as the user who queued it, in its
+ own systemd unit. Commands: gq (the queue) and gpuq (the prefix).

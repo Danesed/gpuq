@@ -15,6 +15,9 @@ run() { echo "+ $*"; if [[ $DRY == 0 ]]; then "$@"; fi; }
 if [[ $DRY == 0 && $EUID -ne 0 ]]; then
   echo "uninstall.sh: run as root, or use --dry-run" >&2; exit 1
 fi
+if grep -qs '^package=' /opt/gpuq/VERSION; then
+  echo "uninstall.sh: gpuq is installed as a package here: sudo apt remove gpuq (or purge)" >&2; exit 1
+fi
 run systemctl disable --now gpuq.service || true
 run rm -f /etc/systemd/system/gpuq.service /usr/local/bin/gq /usr/local/bin/gpuq /etc/gpuq/system
 run rm -rf /opt/gpuq

@@ -45,6 +45,11 @@ if [[ $DRY == 0 && $EUID -ne 0 ]]; then
   echo "install.sh: run as root (sudo ./install.sh), or use --dry-run to see the steps" >&2
   exit 1
 fi
+if [[ $TEST == 0 ]] && grep -qs '^package=' "$PREFIX/VERSION"; then
+  echo "install.sh: gpuq is installed as a package here: upgrade the package, or first" \
+    "run: sudo apt remove gpuq" >&2
+  exit 1
+fi
 command -v systemctl >/dev/null || { echo "install.sh: systemd is required" >&2; exit 1; }
 /usr/bin/python3 -c 'import sys; sys.exit(sys.version_info < (3, 9))' \
   || { echo "install.sh: /usr/bin/python3 must be 3.9 or newer" >&2; exit 1; }

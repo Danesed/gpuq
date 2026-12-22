@@ -1,0 +1,7 @@
+#!/bin/sh
+set -e
+# Over an install made by install.sh: stop its daemon while the files change.
+# Running jobs go on (units of their own), queued jobs wait (/var/lib/gpuq).
+if [ "$1" = install ] && [ -d /run/systemd/system ]; then
+  systemctl stop gpuq.service 2>/dev/null || true
+fi

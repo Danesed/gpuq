@@ -1,0 +1,5 @@
+#!/bin/sh
+set -e
+# Only the daemon stops: running jobs go on.
+if [ -d /run/systemd/system ]; then systemctl stop gpuq.service || true; fi
+rm -rf /opt/gpuq/gpuq/__pycache__

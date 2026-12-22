@@ -1,0 +1,34 @@
+#!/bin/sh
+set -e
+case "$1" in configure|abort-upgrade|abort-deconfigure|abort-remove) ;; *) exit 0;; esac
+umask 022
+getent group gpuq >/dev/null || groupadd --system gpuq
+# The unit that install.sh wrote would hide the package's one.
+old=/etc/systemd/system/gpuq.service
+if [ -f "$old" ] && [ ! -L "$old" ]; then
+  rm -f /etc/systemd/system/multi-user.target.wants/gpuq.service
+  if cmp -s "$old" /usr/lib/systemd/system/gpuq.service; then rm -f "$old"; else
+    mv -f "$old" "$old.old"
+    echo "gpuq: $old was not the package's unit: kept as $old.old"
+  fi
+fi
+# Bytecode that every user can read (the daemon's own is for root only).
+rm -rf /opt/gpuq/gpuq/__pycache__
+/usr/bin/python3 -I -m compileall -q /opt/gpuq/gpuq
+# While it exists, clients never fall back to a private queue.
+mkdir -p /etc/gpuq
+echo "# gpuq system install. Clients refuse a private queue while this file exists." \
+  > /etc/gpuq/system
+deb-systemd-helper unmask gpuq.service >/dev/null || true
+if deb-systemd-helper --quiet was-enabled gpuq.service; then
+  deb-systemd-helper enable gpuq.service >/dev/null || true
+else
+  deb-systemd-helper update-state gpuq.service >/dev/null || true
+fi
+if [ -d /run/systemd/system ]; then
+  systemctl --system daemon-reload >/dev/null || true
+  deb-systemd-invoke restart gpuq.service >/dev/null || true
+fi
+if [ "$1" = configure ] && [ -z "$2" ]; then
+  echo "gpuq: shared GPUs: gq gpus 1,2,3 (as root)   operators: usermod -aG gpuq USER   check: gq doctor"
+fi

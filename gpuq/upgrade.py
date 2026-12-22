@@ -25,6 +25,7 @@ from . import __version__, osread
 from .ops import UserError
 
 UPSTREAM = "https://github.com/Danesed/gpuq.git"
+PACKAGE = "https://github.com/Danesed/gpuq/releases/latest/download/gpuq_all.deb"
 # The folder that holds gpuq/ and bin/: /opt/gpuq after install.sh.
 PREFIX = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 REF_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,199}")
@@ -48,7 +49,8 @@ def git_env():
 # ---------------------------------------------------------------- version
 
 def read_version_file(prefix=None):
-    """The VERSION file that install.sh writes (key=value lines), or {}."""
+    """The VERSION file that install.sh writes, or the package brings (key=value
+    lines; package=deb), or {}."""
     try:
         text = osread.read_text(os.path.join(prefix or PREFIX, "VERSION"), 4096)
     except OSError:
@@ -80,6 +82,9 @@ def installed(prefix=None):
     """(version, commit, how): what this gq runs."""
     prefix = prefix or PREFIX
     v = read_version_file(prefix)
+    if v.get("package"):
+        return (v.get("version", __version__), v.get("commit", "unknown"),
+                f"installed as a {v['package']} package in {prefix}")
     if v:
         return (v.get("version", __version__), v.get("commit", "unknown"),
                 f"installed by install.sh on {v.get('installed', '?')} in {prefix}")
@@ -148,7 +153,8 @@ def cmd_version(a):
     else:
         when = "just now" if not age else f"{int(age // 60)} min ago"
         print(f"  GitHub main: commit {short(sha)} (checked {when}). "
-              f"To install it: sudo gq upgrade")
+              + ("The newest package: " + PACKAGE if read_version_file().get("package") else
+                 "To install it: sudo gq upgrade"))
 
 
 # ---------------------------------------------------------------- upgrade
@@ -212,6 +218,9 @@ def cmd_upgrade(a):
     ref = a.ref
     if not REF_RE.fullmatch(ref) or ".." in ref:
         raise UserError(f"bad ref {ref!r}: use a branch, a tag or a full commit hash")
+    if read_version_file().get("package"):
+        raise UserError("gpuq is installed as a package here: upgrade it with the new package "
+                        f"(curl -fLO {PACKAGE} && sudo apt install ./gpuq_all.deb)")
     root = os.geteuid() == 0
     if not root and not a.dry_run:
         raise UserError("the upgrade installs code that runs as root: run it as root "
