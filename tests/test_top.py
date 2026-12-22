@@ -11,7 +11,7 @@ import time
 
 import pytest
 
-from gpuq import tui
+from gpuq import gantt, tui
 from test_queue import held, queue
 
 UP, DOWN, LEFT, RIGHT = "\x1b[A", "\x1b[B", "\x1b[D", "\x1b[C"
@@ -178,20 +178,69 @@ def busy(gpus=4, running=2, queued=70, **more):
                      cores=dict(pool=32, used=8, free=24)), **more)
 
 
-@pytest.mark.parametrize("w,h", ((60, 20), (80, 24), (100, 30), (140, 45), (200, 60)))
+@pytest.mark.parametrize("w,h", ((60, 20), (80, 24), (80, 30), (136, 31), (89, 46), (140, 48), (200, 60)))
 @pytest.mark.parametrize("sel", (0, 7, 40, 77))
 def test_every_gpu_the_cursor_and_the_queue_fit_the_window(w, h, sel):
     lines, ids = tui.frame(busy(), sel=sel, width=w, height=h, last="step 1")
     text = "\n".join(lines)
     assert len(lines) == h and all(len(t) < w for t in lines) and len(ids) == 78
-    assert all(f"\n  GPU {g}  util " in text for g in range(4))
-    assert [t for t in lines if t.startswith("▸")] and f"#{ids[sel]}" in next(
-        t for t in lines if t.startswith("▸"))
+    assert all(re.search(f"\n[ ▸] GPU {g}  util ", text) for g in range(4))
+    assert re.search(f"▸[ ■](├─|└─|◌)? ?.?#{ids[sel]} |▸ GPU .*#{ids[sel]}\\b|▸ +[├└]─ .*#{ids[sel]} ", text)
     queue = sum(t.count("◌ #") for t in lines if not t.startswith(" #"))
-    assert queue >= {20: 3, 24: 3, 30: 4, 45: 12, 60: 24}[h]
+    assert 3 <= queue <= 8                                  # short: it scrolls
     assert text.count(f"#{ids[sel]} ") >= 2                 # its row, and the lines about it
-    if h >= 45:                                             # the timeline: all the GPUs or nothing
-        assert all(sum(t.startswith(f"  GPU {g} ") for t in lines) == 2 for g in range(4))
+    chart = lines[next((n for n, t in enumerate(lines) if re.match("━+ timeline ", t)), h):]
+    assert bool(chart) == (h >= 30)
+    if chart:                                               # every GPU, and what runs on each
+        assert [t[:5] for t in chart if t.startswith("GPU")] == [f"GPU {g}" for g in range(4)]
+        tree = "\n".join(lines[:next(n for n, t in enumerate(lines) if "━ queue ━" in t)])
+        assert all(re.search(f"#{i}  +\\S.*G", tree) for i in ids[:8]) and tree.count("pid") == 4
+
+
+@pytest.mark.parametrize("w,h,rows", ((136, 31, 8), (80, 30, 8), (80, 24, 8), (150, 48, 12)))
+def test_what_runs_stays_under_its_gpu_in_a_low_window(w, h, rows):
+    """name, memory (and the end, if it is wide) of each; two on a line when it is low."""
+    snap = busy()
+    lines, _ = tui.frame(snap, width=w, height=h, last="")
+    tree = [t for t in lines if re.match(".{4}[├└]─ ", t)]
+    assert len(tree) == rows
+    first = [next(n for n, t in enumerate(lines) if t[2:7] == f"GPU {g}") for g in range(4)] + [99]
+    for g, c in enumerate(snap["gpus"]):
+        under = "\n".join(lines[first[g]:first[g + 1]])
+        assert all(f"#{i} " in under for i in c["jobs"]) and str(c["foreign"][0]["pid"]) in under
+        assert w < 100 or under.count("ends ") >= 2
+
+
+def test_with_too_many_running_jobs_the_timeline_stays_and_the_gpu_names_them():
+    lines, ids = tui.frame(busy(running=9), sel=20, width=136, height=31, last="")
+    assert any(re.match("━+ timeline ", t) for t in lines) and f"#{ids[20]}" in next(
+        t for t in lines if t.startswith("▸ GPU"))
+
+
+@pytest.mark.parametrize("h", (31, 48))
+def test_the_layout_does_not_move_with_the_cursor(h):
+    snap = busy()
+    where = {tuple(n for n, t in enumerate(tui.frame(snap, sel=sel, width=136, height=h,
+                                                     last="step 1" if sel < 8 else "")[0])
+                   if t.startswith(("━", "GPU"))) for sel in range(78)}
+    assert len(where) == 1
+
+
+def test_the_bar_of_the_job_under_the_cursor_is_lit_and_always_there(monkeypatch):
+    monkeypatch.setenv("COLORTERM", "truecolor")
+    snap = busy()
+    lit = "\x1b[0;1;38;2;26;29;35;48;2;205;214;223m"
+    near = [b["id"] for b in snap["bars"] if b["start"] < snap["now"] + 10 * 3600]
+    for sel, jid in enumerate([j["id"] for j in snap["jobs"]]):
+        lines, ids = tui.frame(snap, sel=sel, width=136, height=31, color=True, last="")
+        chart = "\n".join(lines[next(n for n, t in enumerate(lines) if "timeline" in t):-2])
+        assert ids[sel] == jid and (lit in chart) == (jid in near), jid
+
+
+def test_lines_are_shared_running_jobs_first():
+    assert gantt.share([(0, 0, 1), (1, 2, 5), (2, 3, 5), (3, 4, 5)], 11) == ({0: 1, 1: 3, 2: 3, 3: 4}, False)
+    assert gantt.share([(0, 0, 1), (1, 1, 2)], 9) == ({0: 1, 1: 2}, True)       # all of it, and air
+    assert gantt.share([(0, 3, 9), (1, 0, 9)], 2) == ({0: 1, 1: 1}, False)      # never less than a line
 
 
 def test_a_running_job_is_on_the_screen_once():

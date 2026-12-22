@@ -1,8 +1,8 @@
 """`gq top`: a live view with keys (standard library, no curses).
 
-One screen, top to bottom: the GPUs, each with the jobs that run on it as a
-tree; the queue; the timeline, one line for each GPU; the job under the
-cursor in full; the keys. A job is on the screen once: it runs, or it waits.
+One screen, top to bottom: the GPUs, each with what runs on it (two jobs on a
+line in a low window); a few rows of the queue; the timeline, with a bar for
+each job; the job under the cursor, and its bar lit; the keys.
 Colours are those of `gq` and `gq gantt`.
 Enter opens the card of a queued job: its GPU, priority, memory, mode and
 place, changed with the arrows or by typing. Space marks several jobs; then a
@@ -31,6 +31,7 @@ PGUP, PGDN = (b"\x1b[5~",), (b"\x1b[6~",)
 HOME, LAST = (b"\x1b[H", b"\x1bOH", b"\x1b[1~", b"\x1b[7~"), (b"\x1b[F", b"\x1bOF", b"\x1b[4~", b"\x1b[8~")
 
 QUEUED = ("PENDING", "HELD")
+QUEUE = 5  # rows of the queue: it scrolls, the timeline has the room
 END = (("?", "all keys"), ("q", "quit"))
 HELP = (
     ("move", (("↑ ↓  j k", "one row; PgUp PgDn: ten rows; Home End: the first, the last"),)),
@@ -47,7 +48,7 @@ HELP = (
         ("/", "search by id, name or user (empty: all)"), ("u", "only my jobs"),
         ("f", "show or hide finished jobs"),
         ("x", "similar queued jobs: one line for all (a key acts on all), or one each"),
-        ("t", "the whole timeline"))),
+        ("t", "the whole timeline (+3 beside a GPU: jobs with no room on the small one)"))),
     ("the GPUs", (
         ("F", "close a GPU to your jobs (gq free), or open it again"),
         ("g", "change the shared GPU set"))))
@@ -225,10 +226,11 @@ def gutter(g, ln, on, marked, mode):
     return bg
 
 
-def gpu_part(g, snap, bars, room, picked, cur, marks, hist, mode):
+def gpu_part(g, snap, bars, room, picked, cur, marks, hist, mode, across=1):
     """The GPUs, each with its jobs and the processes outside gpuq under it,
-    in at most room lines (but one for each GPU). What has no line of its own
-    is named in the last one. picked: the ids that the search leaves."""
+    in at most room lines (0: named beside the GPU). What has no line of its
+    own is named in the last one. picked: the ids that the search leaves.
+    across: 2 puts two on a line, each with its name, memory and end."""
     jobs, me, now = {j["id"]: j for j in snap["jobs"]}, snap["me"]["user"], snap["now"]
     groups = [(c, [jobs[i] for i in c["jobs"] if i in jobs] + c["foreign"]) for c in snap["gpus"]]
     users = [x.get("user", "?") for _, items in groups for x in items]
@@ -237,7 +239,18 @@ def gpu_part(g, snap, bars, room, picked, cur, marks, hist, mode):
     caps = [0] * len(groups)
     for n in range(max((len(items) for _, items in groups), default=0)):
         for i, (_, items) in enumerate(groups):
-            caps[i] += len(items) > n and sum(caps) < room
+            caps[i] += len(items) > n and sum(caps) < room * across
+
+    def half(c, x):
+        """The cells of a job when two share a line."""
+        u = x.get("user", "?")
+        if "pid" in x and "state" not in x:
+            return [("pid", grey), (f"{x['pid']} {clean(u)}" + " not gpuq" * wide, S(fg=gantt.ORANGE) if mode else PLAIN),
+                    (fmt_mem(x["mem"]), PLAIN), ("", PLAIN)][:3 + wide]
+        ident, *_, name, mem, _, _, _ = cells(c, x)
+        end = view.ends(bars.get(x["id"]), now, False)
+        return [ident, name if u == me else (f"{clean(u)}: {name[0]}", S(fg=colors.get(u)) if mode else PLAIN),
+                mem, (end, S(fg=STATE_RGB["running"]) if mode else PLAIN)][:3 + wide]
 
     def cells(c, x):
         u = x.get("user", "?")
@@ -254,12 +267,15 @@ def gpu_part(g, snap, bars, room, picked, cur, marks, hist, mode):
                 (view.run_time(x, now), grey), (view.ends(bars.get(x["id"]), now, g.w >= 99),
                                                 grey if far or not mode else S(fg=STATE_RGB["running"])),
                 (f"prio {x['prio']}" if x["prio"] else "", grey)]
-    table = [[cells(c, x) for x in items] for c, items in groups]
-    name = 2 if others else 1
+    wide = g.w >= 119
+    table = [[(half if across > 1 else cells)(c, x) for x in items] for c, items in groups]
+    name = 2 if others and across == 1 else 1
     every = [[t for t, _ in r] for rows in table for r in rows]
-    wid = widths(every, name, g.w - 7) if every else []
+    step = (g.w - 7) // across                             # from one job of a line to the next
+    wid = widths(every, name, step - 4 * (across - 1)) if every else []
     for (c, items), rows, cap in zip(groups, table, caps):
-        ln, x = gantt.gpu_head(g, c["index"], dict(c, spark=(hist or {}).get(c["index"])), mode, x0=2)
+        history = (hist or {}).get(c["index"]) if room or g.w >= 99 else None
+        ln, x = gantt.gpu_head(g, c["index"], dict(c, spark=history), mode, x0=2, calm=True)
         if not c["allowed"]:
             x = g.text(ln, x, "   not used by gpuq", grey)
         else:
@@ -267,23 +283,57 @@ def gpu_part(g, snap, bars, room, picked, cur, marks, hist, mode):
                        S(fg=view.free_rgb(c["avail"], c["total"]), bold=True) if mode else PLAIN)
         if c["index"] in snap.get("closed", ()):
             x = g.text(ln, x, "   closed to your jobs: F", S(fg=view.YELLOW, bold=True) if mode else PLAIN)
-        full = cap if cap == len(items) else max(0, cap - 1)
+        if not cap:
+            beside(g, ln, max(x + 3, 80 if g.w >= 99 else 0), items, rows, cur, marks, mode)
+            continue
+        full = cap if cap == len(items) else cap - 1
         for n in range(full):
             jid = items[n].get("id")
-            ln = g.line()
-            bg = gutter(g, ln, jid is not None and jid == cur, jid in marks, mode)
-            g.text(ln, 4, "└─" if n == len(items) - 1 else "├─", (grey[0], bg, False, False))
-            put(g, ln, 7, rows[n], wid, name, (name + 1, name + 2), bg)
-        if full < len(items):
-            if cap:
+            on, x = jid is not None and jid == cur, 7 + n % across * step
+            if across == 1:
                 ln = g.line()
-                x = g.text(ln, 4, "└─", grey)
+                bg = gutter(g, ln, on, jid in marks, mode)
+            else:
+                ln = g.line() if n % across == 0 else ln
+                bg, at = view.SELBG if on and mode else None, 0 if x == 7 else x - 3
+                if on:
+                    g.text(ln, x - 1, " " * (sum(wid) + 2 * len(wid)), S(bg=bg))
+                g.text(ln, at, ("▸" if on else " ") + ("■" if jid in marks else " "),
+                       S(fg=view.ACCENT if mode else None, bold=True))
+            if x == 7:
+                g.text(ln, 4, "└─" if n + across >= len(items) else "├─",
+                       (grey[0], bg if across == 1 else None, False, False))
+            put(g, ln, x, rows[n], wid, name, (name + 1, name + 2) if across == 1 else (name + 1,), bg)
+        if full < len(items):
+            ln = g.line()
+            x = g.text(ln, 4, "└─", grey)
             gutter(g, ln, False, False, mode)
             for n in range(full, len(items)):
                 on = items[n].get("id") is not None and items[n]["id"] == cur
                 if on:
                     g.text(ln, 0, "▸", S(fg=view.ACCENT if mode else None, bold=True))
                 x = g.text(ln, x, " " + rows[n][0][0], S(bg=view.SELBG, bold=True) if on and mode else grey)
+
+
+def beside(g, ln, x, items, rows, cur, marks, mode):
+    """The jobs of a GPU by id, on its own line; the one under the cursor
+    always, a … for those that do not fit."""
+    at = next((n for n, i in enumerate(items) if i.get("id") is not None and i["id"] == cur), None)
+    if at is not None:
+        g.text(ln, 0, "▸", S(fg=view.ACCENT if mode else None, bold=True))
+    names, first = [r[0][0] for r in rows], 0
+    while first < (at or 0) and x + len(" ".join(names[first:at + 1])) + 4 > g.w:
+        first += 1
+    if first:
+        x = g.text(ln, x, "… ", S(fg=GREY) if mode else PLAIN)
+    for n in range(first, len(items)):
+        if x + len(names[n]) + 2 * (n < len(items) - 1) > g.w:
+            g.text(ln, x, "…", S(fg=GREY) if mode else PLAIN)
+            break
+        live = items[n].get("id") is not None
+        x = g.text(ln, x, names[n], S(fg=gantt.INK, bg=gantt.FG, bold=True) if n == at and mode else
+                   S(fg=view.YELLOW, bold=True) if live and items[n]["id"] in marks and mode else
+                   S(bold=live) if live or not mode else S(fg=GREY)) + 1
 
 
 def waits_for(r):
@@ -295,8 +345,9 @@ def waits_for(r):
     return why[10:] if why.startswith("waits for ") else why.replace(", which has waited long", "")
 
 
-def starts(r, bars, now):
-    """The planned start of a row of the queue (several jobs: first → last)."""
+def starts(r, bars, now, wide=True):
+    """The planned start of a row of the queue (several jobs: first → last,
+    or first … if not wide)."""
     if r["state"] == "HELD":
         return "held"
     bs = [b for b in (bars.get(i) for i in view.ids_of(r)) if b and b["state"] == "queued" and b["start"]]
@@ -305,12 +356,13 @@ def starts(r, bars, now):
     at = sorted(bs, key=lambda b: b["start"])
     first, last = ("now" if b["start"] - now < 60 else "~" + hm(b["start"], now) for b in (at[0], at[-1]))
     if len(view.ids_of(r)) > 1:
-        return first + (f" → {last}" if last != first else "")
+        return first + ("" if last == first else f" → {last}" if wide else " …")
     return f"{first} · GPU {','.join(map(str, at[0]['gpus']))}"
 
 
-def queue_part(g, rows, snap, bars, cur, marks, mode):
-    """The queue (and what else is in rows: finished jobs), one line per row."""
+def queue_part(g, rows, top, room, snap, bars, cur, marks, mode):
+    """room lines of the queue (and what else is in rows: finished jobs) from
+    row top on. The columns are those of all the rows: they do not move."""
     me, now = snap["me"]["user"], snap["now"]
     live = all(view.state_of(r) in view.ORDER for r in rows)
     keep = {"USER": any(r["user"] != me for r in rows), "PRIO": any(r["prio"] for r in rows),
@@ -325,7 +377,7 @@ def queue_part(g, rows, snap, bars, cur, marks, mode):
         col = S(fg=STATE_RGB.get(st, GREY)) if mode else PLAIN
         if st in view.ORDER:
             when, why = (view.ends(bars.get(r["id"]), now), "") if st in LIVE else \
-                (starts(r, bars, now), waits_for(r))
+                (starts(r, bars, now, g.w >= 99), waits_for(r))
         else:
             when = f"{st} {hm(r['end_ts'], now)}" if r["end_ts"] else st
             why = " · ".join(t for t in (f"ran {view.run_time(r, r['end_ts'])}" if r["start_ts"] else "",
@@ -340,41 +392,10 @@ def queue_part(g, rows, snap, bars, cur, marks, mode):
     right = [heads.index(h) for h in ("MEM", "PRIO") if h in heads]
     wid = widths([heads] + [[t for t, _ in d] for d in data], 1, g.w - 2)
     put(g, g.line(), 2, [(h, S(fg=GREY if mode else None, bold=True)) for h in heads], wid, 1, right, None)
-    for r, d in zip(rows, data):
+    for r, d in list(zip(rows, data))[top:top + room]:
         ln = g.line()
         bg = gutter(g, ln, cur in view.ids_of(r), any(i in marks for i in view.ids_of(r)), mode)
         put(g, ln, 2, d, wid, 1, right, bg)
-
-
-def strip(g, snap, lanes, mode, hours=12):
-    """The next hours, one line for each GPU: how full its memory is planned to
-    be (▁ to █), and #ID where a queued job starts."""
-    now, x0 = snap["now"], 10
-    w, span = g.w - x0, hours * 3600
-    col = lambda t: int((t - now) / span * w)  # noqa: E731
-    grey = S(fg=GREY) if mode else PLAIN
-    ln = g.line()
-    g.text(ln, 0, "timeline", S(fg=view.ACCENT if mode else None, bold=True))
-    x = g.text(ln, x0, "now", S(fg=RED if mode else None, bold=True))
-    for t in gantt.ticks(now, now + span, w, 10):
-        if x < x0 + col(t) <= g.w - len(hm(t, now)):
-            x = g.text(ln, x0 + col(t), hm(t, now), grey)
-    for c in (c for c in snap["gpus"] if c["index"] in lanes):
-        ln = g.line()
-        g.text(ln, 2, f"GPU {c['index']}", S(bold=True))
-        here = [b for b in snap["bars"] if b["start"] and c["index"] in b["gpus"] and b["end"] > now]
-        for k in range(w):
-            t = now + (k + .5) / w * span
-            mb = c["foreign_used"] + sum(c["total"] if b["mode"] == "reserved" else b["mem_mb"] or 0
-                                         for b in here if b["start"] <= t < b["end"])
-            pct = min(100, mb * 100 // max(1, c["total"]))
-            g.text(ln, x0 + k, gantt.SPARK[1 + pct * 7 // 100] if pct else "·",
-                   S(fg=gantt.shade(gantt.BLUE, .6)) if mode and pct else grey)
-        end = 0
-        for b in sorted((b for b in here if b["state"] == "queued"), key=lambda b: b["start"]):
-            text = f"#{b['id']}"
-            if col(b["start"]) >= end and col(b["start"]) + len(text) <= w:
-                end = g.text(ln, x0 + col(b["start"]), text, S(bold=True)) - x0 + 1
 
 
 def command(cmd):
@@ -415,7 +436,9 @@ def about_part(g, r, snap, bar, last, n, mode):
               ("" if r["mine"] else f" · {r['user']}", plain)]
     cmd = "(command hidden: not your job)" if r.get("hidden") else command(r.get("cmd") or [])
     rows = [parts, [("$ ", grey), (cmd, plain)]]
-    if last:
+    if last and n == 1:                                    # its state is already under its GPU
+        rows[0] = [parts[0], ("  log ", grey), (last, plain)]
+    elif last:
         rows.insert(2 if n > 2 else 1, [("log ", grey), (last, plain)])
     for row in rows[:n]:
         ln, x = g.line(), 1
@@ -466,34 +489,47 @@ def frame(snap, sel=0, width=120, height=40, query="", mine_only=False, msg="", 
     if x + 20 < g.w:
         g.text(ln, x, f"   cores {k['used']}/{k['pool']}", grey)
 
-    f = Grid(width - 1)                                    # the lines below: the card or the job, the keys
+    f = Grid(width - 1)                                    # the lines below: the card, the keys
     if card:
         card.lines(f, mode)
-    elif last is not None and rows and height >= 20:
-        about_part(f, rows[sel], snap, bars.get(cur), last, 3 if height >= 40 else 2, mode)
     for part in view.wrap(clean(msg), width - 3, 2) if msg else ():
         f.text(f.line(), 0, f" {part} ", S(fg=gantt.INK, bg=view.YELLOW, bold=True)
                if mode else PLAIN)
     if not msg:
         chips(f, CARD_KEYS if card else keys_for(rows[sel] if rows else None, len(marks)), mode)
 
-    # Who gets the lines: the queue at least a few, the jobs under the GPUs
-    # what they need, the timeline one for each GPU, the queue all the rest.
+    # Who gets the lines. The best arrangement that leaves enough of them to
+    # the timeline: jobs under their GPU one or two on a line, a queue of 5 or
+    # 3 rows, 1 to 3 lines about the job under the cursor.
     lanes = [c["index"] for c in snap["gpus"] if c["allowed"]]
-    under = sum(len(c["jobs"]) + len(c["foreign"]) for c in snap["gpus"])
-    room = height - len(f.lines) - 1 - len(snap["gpus"]) - 3
-    under = max(min(len(snap["gpus"]), under), min(under, room - min(len(queue) or 1, 4)))
-    gpu_part(g, snap, bars, under, {i for r in rows for i in view.ids_of(r)}, cur, marks, hist, mode)
-    room, chart = max(3, room - under), []
-    if timeline and not card and width >= 80 and lanes and any(b["start"] for b in snap["bars"]):
-        spare = room - max(1, len(queue)) - 2
-        if spare > 3 * len(lanes):
-            chart = whole(snap, lanes, width - 1, color, waiting=False)  # a short queue: a bar for each job
-        if not chart or len(chart) > spare:
-            t = Grid(width - 1)
-            strip(t, snap, lanes, mode)
-            chart = t.render(mode).split("\n") if room - len(lanes) - 2 >= min(len(queue), 8) else []
-    room -= len(chart) + bool(chart)
+    items = [len(c["jobs"]) + len(c["foreign"]) for c in snap["gpus"]]
+    one, two = sum(items), sum((n + 1) // 2 for n in items)
+    few, short = min(len(queue) or 1, QUEUE), min(len(queue) or 1, 3)
+    about = 0 if card or last is None or not rows or height < 20 else 3 if height >= 40 else 2
+    fixed, chart = 1 + len(snap["gpus"]) + 3 + 3 + len(f.lines), []
+    fits = two <= height - fixed + 2 - about - min(len(queue) or 1, 4)  # what runs, without a timeline
+    if timeline and not card and not finished and width >= 80 and lanes and any(b["start"] for b in snap["bars"]):
+        for under, across, room, n, goal in (
+                (one, 1, few, about, 2 * len(lanes) + 2), (one, 1, short, min(about, 1), 2 * len(lanes) + 2),
+                (two, 2, few, about, 2 * len(lanes) + 2), (two, 2, short, min(about, 1), len(lanes) + 2),
+                (0, 1, short, min(about, 1), 2 * len(lanes))):
+            spare = height - fixed - under - room - n - (n != 1)
+            if spare >= goal and (under or not fits):      # what runs goes before the timeline
+                about = n
+                chart = whole(snap, lanes, width - 1, color, waiting=False, room=spare,
+                              picked=view.ids_of(rows[sel]) if rows else ())
+                room = min(room + spare + 2 - len(chart), QUEUE + 3)
+                break
+    if not chart:
+        room = height - fixed + 2 - about
+        across = 2 if width >= 80 and fits and one > room - min(len(queue) or 1, 4) else 1
+        under = two if across == 2 else max(min(len(items), one), min(one, room - min(len(queue) or 1, 4)))
+        room = max(3, room - under)
+    gpu_part(g, snap, bars, under, {i for r in rows for i in view.ids_of(r)}, cur, marks, hist, mode, across)
+    if about:
+        a = Grid(width - 1)
+        about_part(a, rows[sel], snap, bars.get(cur), last, about, mode)
+        f.lines[:0] = [[[" ", PLAIN]] for _ in range(about - len(a.lines))] + a.lines  # the screen does not move
     at = next((n for n, r in enumerate(queue) if r["id"] == cur), 0)
     top = max(0, min(at - room // 2, len(queue) - room))
     here = queue[top:top + room]
@@ -511,7 +547,7 @@ def frame(snap, sel=0, width=120, height=40, query="", mine_only=False, msg="", 
             x = g.text(ln, x, "  " if x < 15 else " · ", grey)
             x = g.text(ln, x, text, st)
     if here:
-        queue_part(g, here, snap, bars, cur, marks, mode)
+        queue_part(g, queue, top, room, snap, bars, cur, marks, mode)
     elif not rows:
         view.hint(g, "  Nothing runs or waits." if not query else
                   "  No job matches. Clear the search with / and Enter.", mode)
@@ -523,15 +559,16 @@ def frame(snap, sel=0, width=120, height=40, query="", mine_only=False, msg="", 
     return body + [""] * (height - len(foot) - len(body)) + foot, ids
 
 
-def whole(snap, lanes, w, color, waiting=True):
+def whole(snap, lanes, w, color, waiting=True, room=None, picked=()):
     """The timeline with a bar for each job. waiting: name also the jobs with
-    no planned start."""
+    no planned start. room, picked: see gantt.render_text."""
     now = snap["now"]
     foreign = {c["index"]: [(f["pid"], f["mem"]) for f in c["foreign"]] for c in snap["gpus"]}
     bars = [b for b in snap["bars"] if b["state"] not in ("done", "failed", "cancelled")
             and (b["start"] or waiting)]
     lines = gantt.render_text(bars, foreign, lanes, now, now - 2 * 3600, now + 10 * 3600, color=color,
-                              width=w, table=False, me=snap["me"]["user"], head=False).split("\n")
+                              width=w, table=False, me=snap["me"]["user"], head=False, room=room,
+                              picked=picked).split("\n")
     while lines and not gantt_plain(lines[-1]):
         lines.pop()
     return lines

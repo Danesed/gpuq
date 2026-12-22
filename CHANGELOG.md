@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.3
+
+**`gq top`**
+- The timeline has a bar for each job again, and shows every GPU from about 28 lines and 80 columns
+  on. Running jobs get their line first; `+3` beside a GPU counts the jobs with no room (`t`: all).
+- The bar of the job under the cursor is lit, and always there if it starts in the next 10 hours.
+- The queue has 3 to 8 rows and scrolls. The rest of the screen does not move with the cursor.
+- What runs is under its GPU, with name, memory and end: in a low window two jobs share a line.
+- Calmer colours: thin bars, green for the load and blue for the memory.
+
+**`gq gantt`**
+- Longer names in the bars: the time comes only after at least 16 characters of the name.
+
 ## 0.2.2
 
 **`gq top`**

@@ -183,10 +183,12 @@ massimo 90 s, uno alla volta): quello che avvia in background viene fermato quan
   nome (uno sweep) stanno su una riga: `14-17  ◌ 4 queued  ev_s*of4`; `gq ls -a` li mostra uno per
   uno. In `gq top` e `gq ui` un tasto o un controllo su quella riga vale per tutti; `x`, o un clic
   su "4 jobs", la apre.
-- **`gq top`**: vista live nel terminale. Dall'alto: ogni GPU con i job che ci girano; la coda, con
-  la partenza prevista e cosa aspetta ogni job; la timeline delle prossime 12 ore, una riga per GPU
-  (quanto sarà piena, e `#ID` dove parte un job); il job sotto il cursore, con il comando e l'ultima
-  riga del suo log. Ogni job compare una volta sola. La memoria oltre quella chiesta è rossa, con `!`.
+- **`gq top`**: vista live nel terminale. Dall'alto: ogni GPU con quello che ci gira, con nome, memoria
+  e fine (due job per riga se la finestra è bassa); poche righe della coda, che scorrono, con la partenza
+  prevista e cosa aspetta ogni job; la timeline, da 2 ore fa a 10 ore avanti, con una barra per job; il job
+  sotto il cursore, con il comando o l'ultima riga del suo log. La barra di quel job è accesa. `+3` accanto
+  a una GPU della timeline conta i job senza posto: `t` li mostra tutti. La memoria oltre quella chiesta è
+  rossa, con `!`. La timeline vuole circa 28 righe e 80 colonne.
   Frecce, PagSu, PagGiù, Inizio e Fine muovono il cursore; l'ultima riga dice i tasti che valgono per
   quel job. **Invio** apre la scheda di un job in coda: GPU, priorità, memoria, modo e posizione, con le
   frecce o scrivendo il valore; Invio salva, Esc chiude. **Spazio** seleziona più job: la scheda e i

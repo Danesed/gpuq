@@ -257,19 +257,20 @@ AI agents and scripts: read [AGENTS.md](AGENTS.md) (the same text as `gq help ag
 tables are for people; `gq ls --json`, `gq show ID --json` and `gq status --json` are for programs.
 
 **`gq top`** — a live terminal view, in the look of a labstatus dashboard. From the top: each GPU
-with its load, its memory (green, yellow from 30 %, red from 70 %) and the jobs that run on it; the
-queue, with the planned start and what each job waits for; the timeline of the next 12 hours, one line
-for each GPU (how full it is planned to be, and `#ID` where a job starts); the job under the cursor,
-with its command and the last line of its log. A job is on the screen once. Memory over what a job
-asked is red, with a `!`. In a small window the queue and the GPUs keep their place, and the timeline goes.
+with its load, its memory and what runs on it, with name, memory and end (two jobs on a line if the
+window is low); a few rows of the queue, which scroll, with the planned start and what each job waits for;
+the timeline, 2 hours back and 10 ahead, with a bar for each job; the job under the cursor, with its command
+or the last line of its log. The bar of that job is lit. `+3` beside a GPU of the timeline counts the jobs
+with no room: `t` shows them all. Memory over what a job asked is red, with a `!`. The timeline needs about
+28 lines and 80 columns.
 
 Arrow keys, PgUp, PgDn, Home and End move the cursor; the last line names the keys that work on that job.
 **Enter** opens the card of a queued job: GPU, priority, memory, mode and place, changed with the arrows
 or by typing; Enter saves, Esc closes. **Space** marks several jobs, and the card and the keys then act on
 all of them. `l` shows the log live (scroll up to stop, End to follow again), `h` hold/release, `c` cancel,
 `R` requeue (same id), `r` retry (a copy), `F` closes a GPU to your jobs or opens it again (`gq free`),
-`/` search, `f` the finished jobs, `x` one line for each job of a sweep, `t` the whole timeline with a bar
-for each job, `?` every key, `q` quits.
+`/` search, `f` the finished jobs, `x` one line for each job of a sweep, `t` the whole timeline, `?` every
+key, `q` quits.
 
 ![gq top](docs/img/top.png)
 
