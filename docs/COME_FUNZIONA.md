@@ -183,12 +183,18 @@ massimo 90 s, uno alla volta): quello che avvia in background viene fermato quan
   nome (uno sweep) stanno su una riga: `14-17  ◌ 4 queued  ev_s*of4`; `gq ls -a` li mostra uno per
   uno. In `gq top` e `gq ui` un tasto o un controllo su quella riga vale per tutti; `x`, o un clic
   su "4 jobs", la apre.
-- **`gq top`**: vista live nel terminale. Frecce per scegliere un job; l'ultima riga dice i tasti
-  che valgono per quel job. **Invio** apre la scheda di un job in coda: GPU, priorità, memoria,
-  modo e posizione, con le frecce o scrivendo il valore; Invio salva, Esc chiude. **Spazio**
-  seleziona più job: la scheda e i tasti valgono per tutti. `h` hold/release,
-  `c` cancel (chiede conferma), `r` retry, `+`/`-` priorità, `[` `]` sposta, `p` fissa le GPU,
-  `m` modo, `g` insieme di GPU condiviso, `l` log, `/` cerca, `u` solo i miei, `q` esci.
+- **`gq top`**: vista live nel terminale. Dall'alto: ogni GPU con i job che ci girano; la coda, con
+  la partenza prevista e cosa aspetta ogni job; la timeline delle prossime 12 ore, una riga per GPU
+  (quanto sarà piena, e `#ID` dove parte un job); il job sotto il cursore, con il comando e l'ultima
+  riga del suo log. Ogni job compare una volta sola. La memoria oltre quella chiesta è rossa, con `!`.
+  Frecce, PagSu, PagGiù, Inizio e Fine muovono il cursore; l'ultima riga dice i tasti che valgono per
+  quel job. **Invio** apre la scheda di un job in coda: GPU, priorità, memoria, modo e posizione, con le
+  frecce o scrivendo il valore; Invio salva, Esc chiude. **Spazio** seleziona più job: la scheda e i
+  tasti valgono per tutti. `l` log dal vivo (scorri in su per fermarlo, Fine per seguirlo di nuovo),
+  `h` hold/release, `c` cancel (chiede conferma), `R` requeue (stesso id), `r` retry (una copia), `F`
+  chiude una GPU ai tuoi job o la riapre (`gq free`), `+`/`-` priorità, `[` `]` sposta, `p` fissa le
+  GPU, `m` modo, `g` insieme di GPU condiviso, `/` cerca, `u` solo i miei, `f` i job finiti, `t` la
+  timeline intera, `q` esci.
 - **`gq ui`**: la dashboard web. Gira solo finché il comando gira, come te. Ascolta su un
   socket Unix in una cartella privata nuova (permessi 0700): solo tu puoi collegarti. Il kernel
   dice chi si collega (`SO_PEERCRED`) e la connessione di un altro utente è chiusa subito.

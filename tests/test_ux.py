@@ -257,7 +257,7 @@ def test_tui_frames(env):
     assert len(ids) == 120 and len(lines) == 24
     assert tui.frame(snap, width=100, height=30)[1] == ids[:1]  # alike: one line
     mark = [t for t in lines if t.startswith("▸ ")]
-    assert len(mark) == 1 and mark[0].split()[1] == str(ids[110])   # selection stays visible
+    assert len(mark) == 1 and mark[0].split()[2] == f"#{ids[110]}"  # selection stays visible
     assert all(len(t) < 60 for t in lines)
     assert any("above" in t and "below" in t for t in lines)
     assert "\x1b[" not in "\n".join(lines)                           # no colour unless asked
@@ -265,9 +265,9 @@ def test_tui_frames(env):
     assert "\x1b[" in colored[0] and len(colored) == 40
     assert lines[0].startswith("━━━ gpuq top ━━━")                  # the labstatus look
     assert any(t.startswith("  GPU 0  util ") and "░" in t for t in lines)
-    assert any(t.startswith("━━━ jobs ━━━") for t in lines)
-    lines, _ = tui.frame(snap, width=100, height=30, keys=True)
-    assert any("pin it to GPUs" in t for t in lines)
+    assert any(t.startswith("━━━ queue ━━━") for t in lines)
+    lines, _ = tui.page("keys", "", tui.help_lines(None), 0, 100, 40, False)
+    assert any("pin it to GPUs" in t for t in lines) and len(lines) == 40
     lines, _ = tui.frame(snap, width=130, height=30, query="job7job7", mine_only=True)
     assert "search: job7job7" in lines[0] and "my jobs only" in lines[0]
     out = env.gq("top", "--once", "--width", "100", "--height", "30")
@@ -276,9 +276,9 @@ def test_tui_frames(env):
     env.gq("cancel", str(done))
     snap = api.call("snapshot")
     lines, ids = tui.frame(snap, width=100, height=30)                # finished: hidden, counted
-    assert done not in ids and any("1 finished jobs hidden" in t for t in lines)
+    assert done not in ids and any("f: 1 finished" in t for t in lines)
     lines, ids = tui.frame(snap, width=100, height=30, finished=True)
-    assert done in ids and not any("hidden" in t for t in lines)
+    assert done in ids and not any("f: 1 finished" in t for t in lines)
 
 
 def test_top_gpu_tree_and_sparkline():
@@ -297,10 +297,10 @@ def test_top_gpu_tree_and_sparkline():
     gpu = next(t for t in lines if t.startswith("  GPU 0"))
     assert "util ████████░░  85%          ▁▄█   mem █████░░░░░ 55/94G" in gpu   # sparkline: fixed width 12
     job_ln, proc_ln = lines[lines.index(gpu) + 1], lines[lines.index(gpu) + 2]
-    assert job_ln.startswith("      ├─ ") and job_ln.split()[1:6] == \
-        ["#6", "alice", "32.0/40.0G", "1h15m", "train"]
-    assert proc_ln.startswith("      └─ ") and proc_ln.split()[1:] == \
-        ["pid", "4242", "bob", "2.9G", "not", "gpuq"]
+    assert job_ln.startswith("▸   ├─ ") and job_ln.split()[2:] == \
+        ["#6", "alice", "train", "32.0/40.0G", "1h15m"]
+    assert proc_ln.startswith("    └─ ") and proc_ln.split()[1:] == \
+        ["pid", "4242", "bob", "not", "gpuq", "2.9G"]
     colored, _ = tui.frame(snap, width=120, height=40, color=True)
     assert "\x1b[0;31m" in "\n".join(colored) and "\x1b[0;1;36m" in colored[0]
 

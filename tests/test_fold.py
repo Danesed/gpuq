@@ -40,14 +40,15 @@ def test_gq_and_gq_ls_show_one_line(env):
 def test_a_key_in_gq_top_acts_on_the_whole_line(env, top):  # noqa: F811
     ids = held(env, "ev_0", "ev_1", "ev_2", "zz")
     t = top()
-    t.wait("1-3 ‖ 3 held")
+    t.wait("‖ #1-3 3× ev_*")
     t.keys("+").wait("(and 2 more)")
     assert [env.job(i)["prio"] for i in ids] == [1, 1, 1, 0]
     t.keys("]").wait("place 1 → 2")
     db_order = sorted(ids, key=lambda i: (-env.job(i)["prio"], env.job(i)["seq"]))
     assert db_order == [ids[3], *ids[:3]]
     t.keys(" ").wait("3 marked")
-    t.keys("\x1b", "x").wait("ev_0", "ev_1", "ev_2")
+    t.keys("\x1b").wait("Space mark")
+    t.keys("x").wait("ev_0", "ev_1", "ev_2")
 
 
 def order(env, ids):
@@ -58,7 +59,7 @@ def order(env, ids):
 def test_brackets_move_what_the_line_shows(env, top):  # noqa: F811
     ids = held(env, "zz", "ev_0", "ev_1", "ev_2", "ev_3")
     t = top()
-    t.wait("2-5 ‖ 4 held")
+    t.wait("‖ #2-5 4× ev_*")
     t.keys("/").wait("search (empty")
     t.keys("ev_2\n").wait("search: ev_2")
     t.keys("[").wait("place 4 → 2")                       # one job, past the line of the others
@@ -76,10 +77,10 @@ def test_brackets_move_what_the_line_shows(env, top):  # noqa: F811
 def test_space_on_a_partly_marked_line_marks_all_of_it(env, top):  # noqa: F811
     held(env, "ev_0", "ev_1", "ev_2")
     t = top()
-    t.wait("1-3 ‖ 3 held")
+    t.wait("‖ #1-3 3× ev_*")
     t.keys("x").wait("ev_0", "ev_1")
     t.keys(" ").wait("1 marked")
-    t.keys("x").wait("1-3 ‖ 3 held")
+    t.keys("x").wait("‖ #1-3 3× ev_*")
     t.keys(" ").wait("3 marked")
 
 

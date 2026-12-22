@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.2
+
+**`gq top`**
+- A job is on the screen once: under its GPU while it runs, else in the queue. The queue gets the
+  lines that this frees: with 70 waiting jobs, a window of 140×45 shows 19 of them (before: none).
+- The queue shows the priority, the planned start with its GPU, and what each job waits for.
+- Memory over what a job asked is red, with a `!`.
+- The timeline has one line for each GPU, never cut. `t` shows the whole of it, and it scrolls.
+- The job under the cursor in full: its command and the last line of its log.
+- New keys: PgUp, PgDn, Home, End; `R` requeues a job (same id); `F` closes a GPU to your jobs or
+  opens it again. The log (`l`) is live and scrolls.
+
 ## 0.2.1
 
 **Safety**

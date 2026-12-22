@@ -120,15 +120,25 @@ def waits(reason):
     return reason
 
 
+def over_memory(r):
+    return r["mode"] != "reserved" and 0 < 1.02 * r["mem_mb"] < (r.get("peak_mb") or 0)
+
+
+def ends(bar, now, how_long=True):
+    """The end of a running job, as far as it is known."""
+    if not bar or bar["state"] not in LIVE:
+        return ""
+    kind, end = gantt.end_info(bar)
+    return {"unknown": "ends ?", "service": "service (no end)"}.get(kind) or \
+        f"ends {'~' if kind == 'estimate' else ''}{hm(end, now)}" + how_long * f" (in {dur(end - now)})"
+
+
 def when_text(r, bar, now):
     """What a user wants to know next about a job, in a few words."""
     st, bits = state_of(r), []
     if st in LIVE and bar and bar["state"] in LIVE:
-        kind, end = gantt.end_info(bar)
-        bits.append({"unknown": "ends ?", "service": "service (no end)"}.get(kind)
-                    or f"ends {'~' if kind == 'estimate' else ''}{hm(end, now)}"
-                       f" (in {dur(end - now)})")
-        if r["mode"] != "reserved" and 0 < 1.02 * r["mem_mb"] < (r.get("peak_mb") or 0):
+        bits.append(ends(bar, now))
+        if over_memory(r):
             bits.append("over the memory it asked")
     elif st == "queued":
         if bar and bar["state"] == "queued" and bar["start"]:
@@ -226,11 +236,9 @@ def run_time(r, now):
     return dur(t) if t >= 60 else f"{int(max(0, t))}s"
 
 
-def job_table(g, rows, bars, now, me, mode, sel=None, marks=()):
+def job_table(g, rows, bars, now, me, mode):
     """One line per row (a job, or similar queued jobs: fold). USER is left
-    out when every job is yours.
-    sel (gq top): the job id under the cursor; marks: the ids chosen with
-    space. Every row then gets a gutter for both."""
+    out when every job is yours."""
     bar = {}
     for b in bars:
         bar.setdefault(b["id"], b)
@@ -246,47 +254,39 @@ def job_table(g, rows, bars, now, me, mode, sel=None, marks=()):
                     + [when_text(r, bar.get(r["id"]), now)])
     n = len(heads)
     wid = [max([len(heads[i])] + [len(d[i]) for d in data]) for i in range(n)]
-    gut = 0 if sel is None else 2
     fixed = sum(wid[i] + 2 for i in range(n) if i not in (2, n - 1))
-    rest = g.w - fixed - 2 - gut
+    rest = g.w - fixed - 2
     wid[2] = max(8, min(wid[2], 40, rest - 2 - min(wid[n - 1], 22)))
     wid[n - 1] = max(4, min(wid[n - 1], rest - 2 - wid[2]))
-    ln, x = g.line(), gut
+    ln, x = g.line(), 0
     for i in range(n):
         x = g.text(ln, x, heads[i].ljust(wid[i]) + "  ", S(fg=GREY if mode else None, bold=True))
     colors = gantt.user_colors([r["user"] for r in rows], me)
     for r, d in zip(rows, data):
         st = state_of(r)
         faint = bool(mode) and st in ("done", "cancelled")
-        ln, x = g.line(), gut
-        on = sel is not None and r["id"] == sel
-        bg = SELBG if on and mode else None
-        marked = any(i in marks for i in ids_of(r))
-        if on or marked:
-            g.text(ln, 0, ("▸" if on else " ") + ("■" if marked else " ")
-                   + " " * (g.w - 2 if on else 0), S(fg=ACCENT if mode else None, bg=bg, bold=True))
+        ln, x = g.line(), 0
         for i in range(n):
-            style = S(fg=GREY if faint else None, bg=bg)
+            style = S(fg=GREY if faint else None)
             if i == 1 and mode:
-                style = S(fg=STATE_RGB.get(st, GREY), bold=st in LIVE, dim=faint, bg=bg)
+                style = S(fg=STATE_RGB.get(st, GREY), bold=st in LIVE, dim=faint)
             elif i == 2 and not faint and r["user"] == me:
-                style = S(bold=True, bg=bg)
+                style = S(bold=True)
             elif heads[i] == "USER" and mode and not faint:
-                style = S(fg=colors.get(r["user"], GREY), bg=bg)
+                style = S(fg=colors.get(r["user"], GREY))
             elif i == n - 1 and mode:
-                style = S(fg=RED if st == "failed" else STATE_RGB[st] if st in INFO_COLOR else GREY,
-                          bg=bg)
+                style = S(fg=RED if st == "failed" else STATE_RGB[st] if st in INFO_COLOR else GREY)
             v = mid_cut(d[i], wid[i]) if i == 2 else d[i][:wid[i]]
             x = g.text(ln, x, v.ljust(wid[i]) + "  ", style)
 
 
-def counts(rows):
+def counts(rows, always=("running", "queued")):
     c = {}
     for r in rows:
         c[state_of(r)] = c.get(state_of(r), 0) + 1
     c["running"] = c.get("running", 0) + c.pop("starting", 0)
     return " · ".join(f"{c.get(k, 0)} {k}" for k in ("running", "queued", "held", "done", "failed",
-                                              "killed", "cancelled") if c.get(k) or k in ("running", "queued"))
+                                              "killed", "cancelled") if c.get(k) or k in always)
 
 
 def gpu_lines(g, snap, mode):
@@ -328,50 +328,6 @@ def gpu_lines(g, snap, mode):
                                ("reserved", "▒ kept for running jobs")) if key in seen]
     g.text(g.line(), 0, f"CPU    {k['used']} of {k['pool']} cores given to jobs"
            + ("      " + "  ".join(legend) if legend else ""), S(fg=GREY) if mode else PLAIN)
-
-
-def gpu_tree(g, snap, mode, cap=3, hist=None):
-    """`gq top`: each GPU as a labstatus dashboard shows it, its jobs and the
-    processes outside gpuq as a tree under it (at most cap lines each).
-    hist: GPU index -> the last utilisation samples (a sparkline)."""
-    jobs = {j["id"]: j for j in snap["jobs"]}
-    users = [j["user"] for j in snap["jobs"]] + [f.get("user", "?") for c in snap["gpus"]
-                                                 for f in c["foreign"]]
-    colors = gantt.user_colors(users, snap["me"]["user"])
-    dim = S(fg=GREY) if mode else PLAIN
-    for c in snap["gpus"]:
-        ln, x = gantt.gpu_head(g, c["index"], dict(c, spark=(hist or {}).get(c["index"])), mode,
-                               x0=2)
-        on = bool(mode) and c["allowed"]
-        if c["allowed"]:
-            x = g.text(ln, x, f"   {gb(c['avail'])} free",
-                       S(fg=free_rgb(c["avail"], c["total"]), bold=True) if on else PLAIN)
-        else:
-            x = g.text(ln, x, "   not used by gpuq", dim)
-        if c["index"] in snap.get("closed", ()):
-            x = g.text(ln, x, "   closed to your jobs", dim)
-        items = []
-        for jid in c["jobs"]:
-            j = jobs.get(jid)
-            if j:
-                items.append([(("▣" if jid in c["reserved_by"] else "") + f"#{jid}", S(bold=True)),
-                              (clean(j["user"]), S(fg=colors.get(j["user"])) if mode else PLAIN),
-                              (mem_text(j), PLAIN), (run_time(j, snap["now"]), dim),
-                              (clean(j["name"]).strip(), dim)])
-        for f in c["foreign"]:
-            u = clean(f.get("user", "?"))
-            items.append([(f"pid {f['pid']}", dim),
-                          (u, S(fg=colors.get(f.get("user", "?"))) if mode else PLAIN),
-                          (fmt_mem(f["mem"]), PLAIN),
-                          ("not gpuq", S(fg=ORANGE) if mode else PLAIN)])
-        if len(items) > cap:  # the last line names the rest
-            items = items[:cap - 1] + [[("… " + " ".join(it[0][0] for it in items[cap - 1:]), dim)]]
-        wid = [max((len(it[k][0]) for it in items if len(it) > k), default=0) for k in range(4)]
-        for n, it in enumerate(items):
-            ln = g.line()
-            x = g.text(ln, 6, ("└─ " if n == len(items) - 1 else "├─ "), dim)
-            for k, (t, st) in enumerate(it):
-                x = g.text(ln, x, (t.ljust(wid[k]) if k < 4 else t) + "  ", st)
 
 
 def hint(g, text, mode):

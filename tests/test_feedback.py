@@ -285,22 +285,23 @@ def test_an_old_exit_file_never_ends_the_next_attempt(env):
 
 def test_a_late_cancel_does_not_mark_the_next_attempt(env, monkeypatch):
     s = env.sched()
-    a = q(env, cmd=("sleep", "1234.73"))
+    a = q(env, cmd=("sh", "-c", "sleep 1234.73"))
     env.wait_state(s, a, "RUNNING")
+    time.sleep(0.3)
     real = sched.stop_job
 
     def late(*x):
         r = real(*x)
         if threading.current_thread().name == "cancel":
-            time.sleep(1)
+            time.sleep(1.5)
         return r
     monkeypatch.setattr(sched, "stop_job", late)
     ts = [threading.Thread(name=op, target=api.call, args=(op,), kwargs={"id": a})
           for op in ("cancel", "requeue")]
-    for t in ts:
-        t.start()
-        time.sleep(0.02)
-    end = time.time() + 3
+    ts[0].start()
+    time.sleep(0.02)
+    ts[1].start()                                     # the scheduler works meanwhile
+    end = time.time() + 4
     while time.time() < end:
         s.tick()
         time.sleep(0.01)
