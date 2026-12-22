@@ -535,10 +535,57 @@ function infoText(j, b, now) {  // what a user wants to know next about a job
   } else if (st === "held") bits.push("held");
   else if (st === "done") bits.push("ended " + tm(j.end_ts));
   else if (st === "failed") bits.push(j.reason || "failed");
-  if (j.prio) bits.push("prio " + j.prio);
   return bits.join(" · ");
 }
+// ---------------------------------------------------------------- changing queued jobs
+const picked = new Set();  // ids ticked in the table
+const unfolded = new Set();  // groups shown one line per job (the ids of their jobs)
+const canEdit = j => !STATIC && QUEUED.has(j.state) && mine(j);
+function gpuChoices(n) {  // "any", and every set of n allowed GPUs
+  const sets = (k, from) => k === 0 ? [[]] : from.flatMap((g, i) => sets(k - 1, from.slice(i + 1)).map(r => [g, ...r]));
+  return ["any", ...sets(n, S.gpus.filter(c => c.allowed).map(c => c.index)).slice(0, 40).map(r => r.join(","))];
+}
+function gpuSelect(value, n, first, onpick) {
+  const opts = gpuChoices(n);
+  if (value && !opts.includes(value)) opts.push(value);
+  return h("select", {class: "cell", title: "Run it only on this GPU", on: {click: e => e.stopPropagation(),
+    change: e => { const v = e.target.value; e.target.blur(); if (first) e.target.value = ""; if (v) onpick(v); }}},
+    first ? h("option", {value: "", text: first}) : null, opts.map(o => h("option", {value: o, selected: o === value, text: o})));
+}
+function prioInput(value, onpick) {  // the arrows, or a number and Enter
+  return h("input", {class: "cell", type: "number", step: 1, value: value, placeholder: "–", title: "Priority: higher runs first", on: {
+    click: e => e.stopPropagation(), keydown: e => { if (e.key === "Enter") e.target.blur(); }, blur: () => refresh(),
+    change: e => { if (/^-?\d+$/.test(e.target.value)) onpick(+e.target.value); }}});
+}
+async function changeJobs(ids, action, body, text) {  // then say what it means for the first one
+  try { await api(`/api/jobs/${action}`, {ids: ids, ...body}); } catch (e) { toast(e.message); refresh(); return; }
+  await refresh();
+  const j = S.jobs.find(x => x.id === ids[0]), b = S.bars.find(x => x.id === ids[0]) || {};
+  toast((ids.length > 1 ? ids.length + " jobs" : "#" + ids[0]) + " " + text + (ids.length === 1 && j ? " · " + infoText(j, b, S.now) : ""));
+}
+function renderBulk() {
+  const jobs = S.jobs.filter(j => picked.has(j.id) && canEdit(j)), ids = jobs.map(j => j.id), box = $("#bulk");
+  for (const id of [...picked]) if (!ids.includes(id)) picked.delete(id);
+  if (box.dataset.ids === ids.join() && ids.length) return;  // keep a control that is in use
+  box.dataset.ids = ids.join();
+  if (!ids.length) { fill(box); return; }
+  const n = ids.length + (ids.length > 1 ? " jobs" : " job");
+  const btn = (text, title, fn, cls) => h("button", {class: cls || null, title: title, text: text, on: {click: fn}});
+  fill(box, h("b", {text: n + " selected"}),
+    h("label", null, "GPU ", gpuSelect(null, Math.max(...jobs.map(j => j.ngpus)), "choose…", v => changeJobs(ids, "set", {gpu_ids: v}, "GPU " + v))),
+    h("label", null, "Priority ", prioInput("", v => changeJobs(ids, "set", {prio: v}, "priority " + v))),
+    btn("Move first", "Ahead of your other queued jobs", () => changeJobs(ids, "move", {first: true}, "moved first")),
+    btn("Move last", "Behind your other queued jobs", () => changeJobs(ids, "move", {last: true}, "moved last")),
+    jobs.some(j => j.state === "PENDING") ? btn("Hold", "Keep them queued but do not start them", () => changeJobs(jobs.filter(j => j.state === "PENDING").map(j => j.id), "hold", {}, "held")) : null,
+    jobs.some(j => j.state === "HELD") ? btn("Release", "Let them start again", () => changeJobs(jobs.filter(j => j.state === "HELD").map(j => j.id), "release", {}, "released")) : null,
+    btn("Cancel…", "Asks first", async () => { if (await ask(`Cancel ${n}? ` + ids.map(i => "#" + i).join(" "))) changeJobs(ids, "cancel", {confirm: true}, "cancelled"); }, "danger"),
+    btn("Clear", "Select nothing", () => { picked.clear(); renderTable(); }));
+}
+
 function renderTable() {
+  renderBulk();
+  const used = document.activeElement;  // never pull a cell away while it is being changed
+  if (used && used.classList.contains("cell") && $("#jobs").contains(used)) return;
   const keep = filtered(), byBar = Object.fromEntries(S.bars.map(b => [b.id, b]));
   const order = {RUNNING: 0, STARTING: 0, ADMITTED: 0, PENDING: 1, HELD: 2, DONE: 3, FAILED: 3, CANCELLED: 3};
   const all = S.jobs.filter(keep).sort((a, b) => (order[a.state] ?? 3) - (order[b.state] ?? 3)
@@ -547,8 +594,15 @@ function renderTable() {
   const active = all.filter(j => order[j.state] !== 3), done = all.filter(j => order[j.state] === 3);
   const rows = showAll || searching ? all : active.concat(done.filter(j => j.state !== "CANCELLED").slice(0, RECENT));
   const hidden = all.length - rows.length;
-  const trs = rows.map(j => {
-    const st = jobState(j), b = byBar[j.id] || {}, drag = !STATIC && QUEUED.has(j.state) && mine(j), fin = order[j.state] === 3;
+  // Similar queued jobs share a line (S.groups, made by view.fold): its controls act on all of them.
+  const groups = searching ? [] : S.groups || [], lead = new Map(groups.map(g => [g.ids[0], g]));
+  const folded = new Set(groups.filter(g => !g.ids.some(i => unfolded.has(i))).flatMap(g => g.ids));
+  const toggle = g => h("button", {class: "link fold", title: folded.has(g.ids[0]) ? "Show each job on its line" : "Show them on one line",
+    text: `${g.ids.length} jobs ${folded.has(g.ids[0]) ? "▸" : "▾"}`, on: {click: e => { e.stopPropagation();
+      const open = folded.has(g.ids[0]); g.ids.forEach(i => unfolded[open ? "add" : "delete"](i)); renderTable(); }}});
+  const trs = rows.filter(j => !folded.has(j.id) || lead.has(j.id)).map(j => {
+    const g = lead.get(j.id), one = !folded.has(j.id), ids = one ? [j.id] : g.ids;
+    const st = jobState(j), b = byBar[j.id] || {}, drag = canEdit(j), fin = order[j.state] === 3;
     const asked = j.mode === "reserved" && !j.mem_mb ? "whole GPU" : fmtMem(j.mem_mb);
     const used = Math.max(0, ...Object.values(j.used || {})) || j.peak_mb || 0;
     const mem = fin && !j.start_ts ? "–" : j.learning ? h("span", {title: "First run: its memory is measured now", text: "learning"})
@@ -556,17 +610,22 @@ function renderTable() {
     const gpu = j.gpus || (fin ? "–" : j.gpu_ids ? "[" + j.gpu_ids + "]" : j.ngpus > 1 ? j.ngpus + " GPUs" : "any");
     const time = j.start_ts ? fmtDur((j.end_ts || S.now) - j.start_ts) : "–";
     const tr = h("tr", {class: "row" + (fin ? " fin" : "") + (mine(j) ? " mine" : ""), data: {id: j.id, prio: j.prio}, draggable: drag ? "true" : null},
-      h("td", null, drag ? h("span", {class: "grip", title: "Drag to reorder (same priority only)", text: "⠿"}) : null),
-      h("td", {class: "num", text: j.id}),
+      h("td", null, drag ? [h("span", {class: "grip", title: "Drag to reorder. It takes the priority of its new place", text: "⠿"}),
+        h("input", {type: "checkbox", title: "Select, to change several jobs together", on: {click: e => { e.stopPropagation();
+          ids.forEach(i => picked[e.target.checked ? "add" : "delete"](i)); renderBulk(); }}})] : null),
+      h("td", {class: "num", text: one ? j.id : g.text}),
       h("td", null, h("span", {class: "state", style: {background: stateVar(st)}, text: st})),
-      h("td", {class: "jname", title: j.hidden ? "Command hidden: not your job" : j.cmd.join(" "), text: j.name + (j.service ? " (service)" : "")}),
+      h("td", {class: "jname", title: j.hidden ? "Command hidden: not your job" : j.cmd.join(" "), text: (one ? j.name : g.name) + (j.service ? " (service)" : "")}, g ? toggle(g) : null),
       h("td", null, dot(j.user), j.user),
-      h("td", {title: j.cpus ? "cores " + j.cpus : "asks for " + j.cores + " cores", text: gpu + (j.mode === "reserved" ? " 🔒" : "")}),
+      h("td", {title: j.cpus ? "cores " + j.cpus : "asks for " + j.cores + " cores", text: drag ? null : gpu + (j.mode === "reserved" ? " 🔒" : "")},
+        drag ? [gpuSelect(j.gpu_ids || "any", j.ngpus, null, v => changeJobs(ids, "set", {gpu_ids: v}, "GPU " + v)), j.mode === "reserved" ? " 🔒" : ""] : null),
+      h("td", {class: "num"}, drag ? prioInput(j.prio, v => changeJobs(ids, "set", {prio: v}, "priority " + v)) : fin ? "–" : j.prio),
       h("td", null, mem), h("td", {text: time}),
       h("td", {class: "reason" + (st === "failed" ? " bad" : ""), title: j.reason || "", text: infoText(j, b, S.now)}));
+    if (drag) $("input[type=checkbox]", tr).checked = ids.every(i => picked.has(i));
     tr.addEventListener("click", () => showJob(j.id));
     if (drag) {
-      tr.addEventListener("dragstart", e => { e.dataTransfer.setData("text/plain", String(j.id)); tr.style.opacity = .4; });
+      tr.addEventListener("dragstart", e => { e.dataTransfer.setData("text/plain", ids.join()); tr.style.opacity = .4; });
       tr.addEventListener("dragend", () => { tr.style.opacity = 1; });
     }
     tr.addEventListener("dragover", e => { e.preventDefault(); const after = e.offsetY > tr.offsetHeight / 2;
@@ -574,17 +633,16 @@ function renderTable() {
     tr.addEventListener("dragleave", () => tr.classList.remove("drop-after", "drop-before"));
     tr.addEventListener("drop", async e => {
       e.preventDefault(); const after = tr.classList.contains("drop-after"); tr.classList.remove("drop-after", "drop-before");
-      const id = +e.dataTransfer.getData("text/plain"), other = j.id;
-      if (!id || id === other) return;
-      try { await api(`/api/job/${id}/move`, after ? {after: other} : {before: other}); toast(`#${id} moved`); refresh(); }
-      catch (err) { toast(err.message); }
+      const moved = e.dataTransfer.getData("text/plain").split(",").map(Number).filter(Boolean);
+      if (!moved.length || moved.some(i => ids.includes(i))) return;
+      changeJobs(moved, "move", after ? {after: ids[ids.length - 1]} : {before: ids[0]}, "moved");
     });
     return tr;
   });
-  const more = hidden > 0 || (showAll && !searching && done.length > RECENT) ? h("tr", null, h("td", {colspan: 9, class: "small morerow"},
+  const more = hidden > 0 || (showAll && !searching && done.length > RECENT) ? h("tr", null, h("td", {colspan: 10, class: "small morerow"},
     h("button", {class: "link", text: showAll ? "Show only the active and the newest finished jobs" : `Show ${hidden} more finished jobs`,
       on: {click: () => { showAll = !showAll; renderTable(); }}}))) : null;
-  fill($("#jobs tbody"), trs.length ? [trs, more] : h("tr", null, h("td", {colspan: 9, class: "emptyrow"},
+  fill($("#jobs tbody"), trs.length ? [trs, more] : h("tr", null, h("td", {colspan: 10, class: "emptyrow"},
     h("b", {text: searching ? "No job matches the search." : "No jobs yet."}), searching ? null : [" Put gpuq in front of your command: ", h("code", {text: "gpuq python train.py"})])));
 }
 
@@ -630,6 +688,7 @@ async function showJob(id, quiet) {
     queued ? h("div", {class: "edit act"},
       field("Priority", "Higher runs first", h("input", {id: "e_prio", type: "number", value: d.prio, disabled: !d.mine}), "prio"),
       field("GPU pin", "Only these GPUs, e.g. 2,3; empty = any allowed GPU", h("input", {id: "e_gpu", value: d.gpu_ids || "", placeholder: "any", disabled: !d.mine}), "gpu"),
+      field("Memory", "Peak GPU memory per GPU, e.g. 20G", h("input", {id: "e_mem", value: d.learning ? "" : fmtMem(d.mem_mb), placeholder: "learned", disabled: !d.mine}), "mem"),
       field("Mode", "shareable: shares a GPU by memory; reserved: GPU alone (timing runs)", sel, "mode"),
       field("Estimate", "Expected duration, for the forecast (e.g. 2h)", h("input", {id: "e_est", placeholder: "e.g. 2h", disabled: !d.mine}), "est")) : null,
     h("dl", null, dl.map(([k, v]) => [h("dt", {text: k}), h("dd", {text: v})])),
@@ -639,7 +698,7 @@ async function showJob(id, quiet) {
 }
 function saveField(d, key) {
   const body = {prio: () => ({prio: +$("#e_prio").value}), gpu: () => ({gpu_ids: $("#e_gpu").value || "any"}),
-                mode: () => ({mode: $("#e_mode").value}), est: () => ({est: $("#e_est").value})}[key]();
+                mem: () => ({mem: $("#e_mem").value}), mode: () => ({mode: $("#e_mode").value}), est: () => ({est: $("#e_est").value})}[key]();
   send(`/api/job/${d.id}/set`, body, "saved");
 }
 function closeJob() { openJob = null; $("#detail").classList.remove("open"); }
@@ -673,7 +732,7 @@ $("#s_save").addEventListener("click", async () => {
 const TOUR = [
   ["#gpusec", "GPUs", "One card per GPU, with the memory a new job can get. The bar: blue = gpuq jobs, light blue = memory kept for jobs that still grow, red = processes outside gpuq."],
   ["#jobsec", "The queue", "The active jobs first, then the newest finished ones. Click a row for details, the live log and the actions. Your own jobs have the buttons; other users' jobs are read-only and their commands are hidden."],
-  ["#jobsec", "Reorder", "Drag a queued job by its ⠿ handle to change its place within the same priority. To jump ahead of other priorities, open it and change the priority."],
+  ["#jobsec", "Change the queue", "In the row of a queued job, choose its GPU and its priority (higher runs first), or drag it by its ⠿ handle to another place. Tick several jobs to change them together."],
   ["#ganttsec", "The timeline", "One lane per GPU: on top, its memory over time; below, the jobs, coloured by user. Running jobs are solid up to now; dashed bars are the forecast. The red line is now. Drag to pan, ctrl + wheel to zoom, hover a bar for details."]];
 function tour(i = 0) {
   document.querySelectorAll(".tour").forEach(e => e.remove());

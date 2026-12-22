@@ -144,3 +144,9 @@ border-radius:12px;padding:12px 14px;box-shadow:0 8px 30px rgba(0,0,0,.25)}
 .tourtext{margin:6px 0}
 .emptyrow{padding:26px;text-align:center;color:var(--muted)}
 .off-text{color:var(--failed)}
+select.cell,input.cell{padding:2px 4px;font-size:12px}
+input.cell{width:4.5em}
+#bulk{align-items:center}
+#bulk:empty{display:none}
+td .cell{color:var(--text)}
+button.fold{padding:0 6px;white-space:nowrap}

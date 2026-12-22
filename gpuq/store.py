@@ -62,6 +62,7 @@ BOUNDS = {
         "gpu_ids": 1024, "state": 16, "after_ok": 2048, "after_any": 2048,
         "when_file": B, "when_log": B, "expect": B, "log": B, "gpus": 1024, "cpus": 8192,
         "pstart": 64, "exitf": B, "avoid": 1024, "reason": B, "pubname": 512,
+        "boxes": 1024,
     },
     "config": {"key": 64, "value": B},
     "events": {"kind": 32, "user": 256, "detail": 1024},
@@ -236,7 +237,7 @@ def connect():
                       ("proxy", "INTEGER NOT NULL DEFAULT 0"), ("pubname", "TEXT"),
                       ("spec_b", "INTEGER NOT NULL DEFAULT 0"),
                       ("oom_retried", "INTEGER NOT NULL DEFAULT 0"),
-                      ("retry_oom", "INTEGER NOT NULL DEFAULT 0")):
+                      ("retry_oom", "INTEGER NOT NULL DEFAULT 0"), ("boxes", "TEXT")):
         if col not in cols:
             db.execute(f"ALTER TABLE jobs ADD COLUMN {col} {decl}")
     if "uid" not in {r[1] for r in db.execute("PRAGMA table_info(events)")}:
@@ -379,6 +380,8 @@ def events_text(db, job=None, n=30, uid=None):
 
 def jlist(text):
     """A JSON list of job ids from the database. Anything else gives []."""
+    if text == "[]":  # nearly every row, thousands of times per snapshot
+        return []
     try:
         v = json.loads(text) if text else []
     except ValueError:

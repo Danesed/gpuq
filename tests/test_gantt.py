@@ -76,17 +76,6 @@ def test_set_and_move_change_the_forecast(env):
     assert fc(env)[0][b]["gpus"] == [1]
 
 
-def test_move_across_priorities_is_refused(env):
-    a = env.submit("--mem", "1G", "--hold", "--", "true")
-    b = env.submit("--mem", "1G", "--hold", "--prio", "2", "--", "true")
-    try:
-        env.gq("move", a, "--before", b)
-    except SystemExit as e:
-        assert "different priority" in str(e)
-    else:
-        raise AssertionError("expected a refusal")
-
-
 def test_terminal_render_empty_and_long(env):
     out = env.gq("gantt", "--color", "never", "--width", "100")
     assert "no jobs" in out and "GPU 0" in out
@@ -221,9 +210,11 @@ def test_term_watch_redraws_and_ends_on_ctrl_c(env, monkeypatch, capsys):
     import time as _time
     from gpuq import cli
     env.submit("--mem", "1G", "--est", "1h", "--", "true")
-    calls = []
+    calls, real = [], _time.sleep
 
     def sleep(s):
+        if s < 1:  # subprocess's own short waits (nvidia-smi)
+            return real(s)
         calls.append(s)
         if len(calls) == 2:
             raise KeyboardInterrupt

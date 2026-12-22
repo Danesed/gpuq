@@ -327,7 +327,8 @@ def test_r7_3_tgi_endpoints_go_through_the_environment_not_argv(env):
     a = adapters.infer(cmd)
     assert not a.get("free_port"), a
     assert a["free_env"] == ["MASTER_PORT", "PROMETHEUS_PORT", "SHARD_UDS_PATH"]
-    kw, notes = api.prepare(cmd, {})
+    env.program(cmd[0])
+    kw, notes = api.prepare(cmd, {"PATH": os.environ["PATH"]})
     assert kw["cmd"] == cmd and kw["free_env"] == a["free_env"]
     # the user's own value wins: nothing is set for it
     b = adapters.infer(cmd, {"PROMETHEUS_PORT": "9100", "SHARD_UDS_PATH": "/tmp/x",

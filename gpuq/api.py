@@ -10,11 +10,13 @@ user's own state folder (~/.gpuq, 0700) directly, and a small scheduler process
 of the same user starts the jobs. Multi-user needs system mode.
 """
 import collections
+import contextlib
 import fcntl
 import grp
 import json
 import os
 import pwd
+import shutil
 import socket
 import struct
 import subprocess
@@ -159,6 +161,31 @@ def peer_uid(sock):
     return uid
 
 
+_LOCAL = threading.local()
+
+
+@contextlib.contextmanager
+def thread_db():
+    """This worker thread's own database connection. It stays open: opening
+    one (schema, migrations, triggers) takes longer than most requests. After
+    an error, or in a transaction that was left open, it is closed."""
+    home, db = store.home(), getattr(_LOCAL, "db", None)
+    if db is not None and _LOCAL.home != home:
+        db.close()
+        db = None
+    if db is None:
+        db = store.connect()
+        db.execute("PRAGMA cache_size=-256")  # KiB: one for each of the WORKERS threads
+    _LOCAL.db, _LOCAL.home = None, home
+    try:
+        yield db
+        if not db.in_transaction:
+            _LOCAL.db, db = db, None
+    finally:
+        if db is not None:
+            db.close()
+
+
 def handle_request(line, uid, wake_fd=None):
     """Validate and run one request. Return the JSON answer (bytes)."""
     try:
@@ -182,11 +209,8 @@ def handle_request(line, uid, wake_fd=None):
                 raise
         else:
             args = schema.validate(op, args)
-        db = store.connect()
-        try:
+        with thread_db() as db:
             res = getattr(ops, op)(db, caller_for(uid), **args)
-        finally:
-            db.close()
         if op in CHANGES and wake_fd is not None:
             try:
                 os.write(wake_fd, b"r")
@@ -462,11 +486,31 @@ def client_common():
                 nice=os.getpriority(os.PRIO_PROCESS, 0))
 
 
+def check_program(word, env, kw):
+    """Refuse a program that does not exist now, instead of after hours in the
+    queue (exit 127): a typo, or a value that lost its option (gq run 0 --mem
+    36G). A path may still appear if the job waits for something first."""
+    if "/" in word:
+        found = os.path.exists(os.path.join(kw["cwd"], word)) or any(
+            kw.get(k) for k in ("after", "after_any", "when_file", "when_log"))
+    else:  # as the job will look for it: relative PATH entries from its folder
+        found = shutil.which(word, path=os.pathsep.join(
+            os.path.join(kw["cwd"], d) for d in env.get("PATH", os.defpath).split(os.pathsep)))
+    if not found:
+        raise ops.UserError(
+            f"there is no program {word!r}, so nothing was queued. "
+            + (f"To set a variable:  env {word} CMD" if "=" in word else
+               "The options of gpuq go before the command, as in: gq run --mem 20G python "
+               "x.py; shell code needs --shell '...'; all commands: gq help"))
+
+
 def prepare(cmd, env, infer=True, keep_argv=False, **kw):
     """The submit arguments of one job (without env, umask, limits and nice),
     and the notes for the user."""
     prefs = store.load_prefs()
     notes = []
+    kw["cwd"] = os.path.abspath(kw.get("cwd") or os.getcwd())
+    check_program(cmd[0], dict(env, **(kw.get("env_set") or {})), kw)
     if infer:
         try:
             a = adapters.infer(cmd, env)
@@ -519,7 +563,6 @@ def prepare(cmd, env, infer=True, keep_argv=False, **kw):
         kw["gpu_ids"] = prefs["default_gpus"]
     if kw.get("mode") is None:
         kw["mode"] = prefs.get("default_mode", "shareable")
-    kw["cwd"] = os.path.abspath(kw.get("cwd") or os.getcwd())
     return dict({k: v for k, v in kw.items() if v is not None}, cmd=list(cmd)), notes
 
 
@@ -596,6 +639,41 @@ def submit_plan(path, chain=False):
         return []
     res = call("submit_many", jobs=jobs, env=env, **client_common())
     return [(r["id"], r["name"]) for r in res]
+
+
+def submit_array(jobs):
+    """Submit the jobs of one gq run --array, all or none. jobs: [(command,
+    submit arguments)]. Return their ids (consecutive: one transaction)."""
+    env, notes, reqs = dict(os.environ), [], []
+    for cmd, kw in jobs:
+        job, notes = prepare(cmd, env, **kw)
+        reqs.append(job)
+    res = call("submit_many", jobs=reqs, env=env, **client_common())
+    return [r["id"] for r in res], notes + res[-1]["notes"]
+
+
+def each(ids, act):
+    """act(id) for every job. A refusal for one job never stops the others."""
+    errors = []
+    for jid in ids:
+        try:
+            act(jid)
+        except ops.UserError as e:
+            errors.append(str(e))
+    if errors:
+        raise ops.UserError("\n".join(errors))
+
+
+def move_jobs(ids, before=None, after=None, first=False, last=False):
+    """Move queued jobs to one place of the queue; they stay in the order given."""
+    done = []
+
+    def move(jid):
+        where = ({"before": before} if before else {"last": True} if last else
+                 {"after": done[-1]} if done else {"first": True} if first else {"after": after})
+        call("move", id=jid, **where)
+        done.append(jid)
+    each(ids, move)
 
 
 def log_tail(job, n=200):

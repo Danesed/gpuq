@@ -52,6 +52,37 @@ def test_unknown_word_is_refused_not_queued():
         cli.main(["lsit"], name="gq")
 
 
+@pytest.mark.parametrize("before", [[], ["--mem", "8G"]])
+@pytest.mark.parametrize("name", list(cli.gq_commands()))
+def test_gpuq_never_queues_a_gq_command(env, name, before):
+    with pytest.raises(SystemExit, match=f"'{name}' is a gq command, so nothing was queued"):
+        cli.main(before + [name, "x"], name="gpuq")
+    assert env.dump() == []
+
+
+@pytest.mark.parametrize("argv,name,says", [
+    (["lsit"], "gq", "gq list"), (["--mem", "8G", "lsit"], "gpuq", "no program 'lsit'"),
+    (["run", "0", "--mem", "36G"], "gq", "options of gpuq go before the command"),
+    (["run", "./missing.sh"], "gq", "no program './missing.sh'"),
+    (["FOO=1", "python3", "x.py"], "gpuq", "env FOO=1 CMD"),
+    (["setsid", "pyhton", "x.py"], "gpuq", "no program 'pyhton'")])
+def test_a_program_that_does_not_exist_is_refused_before_the_queue(env, argv, name, says):
+    with pytest.raises(SystemExit, match=says):
+        cli.main(argv, name=name)
+    assert env.dump() == []
+
+
+def test_the_program_is_looked_up_as_the_job_will(env, tmp_path):
+    (tmp_path / "tool").write_text("#!/bin/sh\n")
+    (tmp_path / "tool").chmod(0o755)
+    env.submit("--cwd", tmp_path, "--", "./tool")
+    env.submit("--env", f"PATH={tmp_path}", "--", "tool")
+    env.submit("--cwd", tmp_path, "--env", "PATH=.", "--", "tool")
+    a = env.submit("--", "true")
+    env.submit("--after", a, "--", "./built-by-the-first-job")
+    assert len(env.dump()) == 5
+
+
 def test_list_is_ls():
     a = cli.parser().parse_args(["list"])
     assert a.command == "list"

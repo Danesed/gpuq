@@ -41,7 +41,10 @@ gpuq recipes (copy, paste, change the script names)
    then: gq plan plan.toml
 
 3. A sweep: one job per learning rate, all queued at once.
-     for lr in 1e-3 3e-4 1e-4; do gq run -q python train.py --lr $lr; done
+     gq run --array 1e-3,3e-4,1e-4 python train.py --lr {i}
+   Shards of one evaluation, then a job after all of them:
+     J=$(gq run -q --array 0-3 python eval.py --shard {i} --nshards {n})
+     gq run --after $J python merge.py
    Or put one command per line in sweep.txt and run: gq plan sweep.txt
 
 4. A timing run: the GPU is reserved for it alone, and it waits until no
@@ -52,6 +55,13 @@ gpuq recipes (copy, paste, change the script names)
      gq run --when-file /data/ready.flag python train.py
    Or when a status log has a matching line:
      gq run --when-log logs/status.log:^ALL_DONE$ python report.py
+
+6. In a container. Name it: gpuq then counts its memory for the job, and
+   gq cancel stops it too.
+     gq run --shell 'docker run --rm --name train --gpus device=$CUDA_VISIBLE_DEVICES IMAGE python train.py'
+
+7. Go on when jobs ended, if all of them succeeded.
+     gq wait 14-17 && ./publish.sh
 
 Look at it:  gq   ·   gq gantt   ·   gq top   ·   gq ui   ·   gq logs ID
 """
@@ -75,6 +85,9 @@ gpuq is the GPU job queue of this server. Use it for every GPU process.
     gpuq CMD ...            wait for a GPU, run CMD, wait for its end; same output,
                             same exit code as CMD (use it under nohup, or for short jobs)
 
+In Docker, name the container: `docker run --rm --name NAME --gpus device=$CUDA_VISIBLE_DEVICES ...`
+(with `--shell`); gpuq then counts its memory and `gq cancel` stops it. Not `docker run -d`.
+
 CMD runs without a shell. For pipes, `&&` or `>` inside the job: `gq run -q --shell 'a && b > out'`.
 
 Useful options (all optional; the defaults are learned from earlier runs of the same script):
@@ -86,6 +99,12 @@ Useful options (all optional; the defaults are learned from earlier runs of the 
     --after ID      start only after job ID succeeded (a chain)
     --expect FILE   the job fails if FILE is missing at the end
     --mode reserved a GPU alone (timing runs)
+
+Many runs of one command: `{i}` is the item, `{n}` their number. It prints the range of ids:
+
+    J=$(gq run -q --array 0-3 python eval.py --shard {i} --nshards {n})    # e.g. 14-17
+    gq run -q --array 1e-4,3e-4 --name lr_{i} python train.py --lr {i}
+    gq run -q --after $J python merge.py
 
 Example of a chain:
 
@@ -100,20 +119,25 @@ Example of a chain:
     gq status --json        gpus[].avail = MiB a new job can get; gpus[].foreign = processes
                             that do not use gpuq
     gq logs ID -n 50        the last 50 lines of the job's log
+    gq stats --json         kinds[]: memory and time asked and used, and an advice
 
 States: PENDING (queued; `reason` says what it waits for), HELD, ADMITTED, STARTING,
 RUNNING, then DONE (exit 0), FAILED (`exit_code`, `reason`) or CANCELLED.
 
-Wait for a job without tokens: a shell loop, not a chat loop.
+Wait for jobs without tokens: one command, in the background, not a chat loop.
 
-    until gq show $T --json | grep -Eq '"state": "(DONE|FAILED|CANCELLED)"'; do sleep 60; done
+    gq wait $T && echo ok   returns when the jobs ended, with one line for each. Exit code 0:
+                            all succeeded; 1: not all; 124: --timeout 2h is over. Several
+                            ids or a range (14-18) are fine; --any: return at the first end
 
 ## Change
 
-    gq cancel ID ...        stop jobs (only yours)
+    gq cancel ID ...        stop jobs (only yours). ID: 14, a range 14-18, or a name 'lr_*'
+                            (a name also needs --yes)
     gq hold ID / gq release ID
     gq retry ID             queue a copy of a finished job; prints the new id
-    gq set ID --prio N      higher runs first
+    gq set ID --gpu 2 --prio 5   change queued jobs (--gpu any: no limit; higher runs first)
+    gq move ID --first      ahead of your other queued jobs (or --last, --before ID, --after ID)
 
 ## Errors
 
@@ -228,7 +252,7 @@ def wizard(a, ask=input):
     if mode == "private":
         print(f"Private mode: only your jobs, state in {store.home()}. "
               + store.MULTI_USER_HELP)
-    snap = api.call("snapshot")
+    snap = api.call("snapshot", finished=0)
     numa = sched.numa_of_gpus()
     print("\nGPUs on this machine:")
     for c in snap["gpus"]:

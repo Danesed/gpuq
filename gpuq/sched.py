@@ -26,7 +26,7 @@ WRAP = os.path.join(os.path.dirname(os.path.abspath(__file__)), "wrap.py")
 # before the wrapper has switched to the user.
 FIXED_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
 FIXED_ENV = {"PATH": FIXED_PATH, "LANG": "C.UTF-8"}
-HELPER_DEADLINE = {"read-exit": 10.0, "check": 10.0, "notify": 90.0}
+HELPER_DEADLINE = {"read-exit": 10.0, "check": 10.0, "notify": 90.0, "boxes": 10.0}
 OUT_LIMIT = 1 << 20  # bytes of a helper's answer
 NOTIFY_QUEUE = 100   # waiting notifications per user (older ones are dropped)
 LAUNCH_TIMEOUT = 60.0  # seconds for systemd-run to start a job's unit
@@ -251,6 +251,12 @@ def pidfd_open(pid):
     if hasattr(os, "pidfd_open"):
         return os.pidfd_open(pid)
     return _libc_call("syscall", 434, pid, 0)  # SYS_pidfd_open on every architecture
+
+
+def pidfd_signal(fd, sig):
+    if hasattr(signal, "pidfd_send_signal"):
+        return signal.pidfd_send_signal(fd, sig)
+    return _libc_call("syscall", 424, fd, int(sig), None, 0)  # SYS_pidfd_send_signal
 
 
 def sealed_memfd(data):
@@ -645,8 +651,10 @@ def owner_map(gpus, running, tag=None):
     in system mode (tag: this install's unit tag), every process of its
     systemd unit (also those that left the session with setsid), but only if
     the cgroup path is exactly the job's unit in its owner's slice, with the
-    row's uid and attempt (R5-2)."""
+    row's uid and attempt (R5-2). A process in a Docker container belongs to
+    the job that started the container (the row's boxes, see find_boxes)."""
     by_sid = {j["pid"]: j["id"] for j in running if j.get("pid")}
+    by_box = {cid: j["id"] for j in running for cid in boxes_of(j)}
     rows = {j["id"]: j for j in running}
     out = {}
     for d in gpus.values():
@@ -664,11 +672,18 @@ def owner_map(gpus, running, tag=None):
                 if jid is None:
                     st = gpu.stat_or_none(pid)
                     jid = by_sid.get(st["sid"]) if st else None
+                if jid is None and by_box:
+                    jid = by_box.get(gpu.box(pid))
             except Exception as e:  # noqa: BLE001
                 gpu.warn(f"GPU process {pid} counted as foreign: {e!r}")
                 jid = None
             out[pid] = jid
     return out
+
+
+def boxes_of(j):
+    """The ids of the Docker containers that a job is known to run."""
+    return [c for c in (j.get("boxes") or "").split(",") if c]
 
 
 def load_barriers(db):
@@ -876,6 +891,21 @@ def session_or_empty(sid):
         return []
 
 
+BOX_KILL_S = 5.0  # time for the wrapper's `docker kill`, after the grace
+
+
+def runs_docker(pids):
+    """True if one of these processes is a Docker client. A container is not
+    the client's child: it goes on after the client's SIGKILL."""
+    for pid in pids:
+        try:
+            if osread.read_bytes(f"/proc/{int(pid)}/comm").strip() == b"docker":
+                return True
+        except OSError:
+            pass
+    return False
+
+
 def kill_session(sid, grace=10.0, wrapper=None):
     """Stop every process group of session sid (the job's): SIGTERM, then
     SIGKILL after grace seconds. This also reaches processes that made their
@@ -898,6 +928,14 @@ def kill_session(sid, grace=10.0, wrapper=None):
     end = time.time() + grace
     while time.time() < end and gpu.session_alive(sid):
         time.sleep(0.1)
+    if wrapper and runs_docker(p for p, _ in session_or_empty(sid)):
+        try:  # the wrapper kills the job's containers (wrap.kill_boxes)
+            os.kill(wrapper, signal.SIGUSR2)
+        except (ProcessLookupError, PermissionError):
+            pass
+        end = time.time() + BOX_KILL_S
+        while time.time() < end and gpu.session_alive(sid):
+            time.sleep(0.1)
     if gpu.session_alive(sid):
         send(signal.SIGKILL)
 
@@ -942,6 +980,13 @@ def kill_unit(unit, grace=10.0, uid=None):
             p.register(fd, select.POLLIN)
             p.poll(grace * 1000)
             done = readable(fd)
+            if not done and runs_docker(gpu.unit_pids(uid, unit)):
+                try:  # the wrapper kills the job's containers (wrap.kill_boxes)
+                    pidfd_signal(fd, signal.SIGUSR2)
+                    p.poll(BOX_KILL_S * 1000)
+                except OSError:
+                    pass
+                done = readable(fd)
         else:
             end, done = time.time() + grace, False
             while time.time() < end and not done:
@@ -1152,6 +1197,7 @@ class Scheduler:
         self.children, self.prev_stat = [], {}
         self.last_tick_s, self._gpus = 0.0, None
         self.pidfds, self.read_fail = {}, {}
+        self.dead = set()  # pids whose end the last reap saw: their pidfd stays readable
         self.helpers = {}  # (what, uid or job id) -> running helper (dict)
         self.recovering, self.recover_fail = set(), {}  # STARTING rows from a crash
         self.backoff = {}   # job id -> (launch tries, not before: monotonic s)
@@ -1174,6 +1220,7 @@ class Scheduler:
         self.pending_res = {}  # job id -> exit record of a recovered job, settled
         #                        after a fresh lookup of its unit (R5-3)
         self.next_check = {}   # uid -> monotonic time of its next trigger check
+        self.asked = {}  # (container id, uid) -> (monotonic time to ask again, delay)
         self.tag = store.unit_tag(self.db) if self.system else None
         if self.system:  # an optional check: a warning, never a refusal to start (R8-2)
             try:
@@ -1524,6 +1571,7 @@ class Scheduler:
         pool, _, _ = live_pool(db, gpus, busy, self.topo)
         released, barriers = [], load_barriers(db)
         before = dict(barriers)
+        asked = {j["id"]: (j["gpu_ids"], j["mode"], j["mem_mb"], j["cores"]) for j in pending}
         picks, reasons = choose(pending, pool, allowed_gpus(db, gpus), live_dep(db), now,
                                 released, barriers)
         for (uid, key), t in barriers.items():
@@ -1544,9 +1592,11 @@ class Scheduler:
                            (why, jid, why))
         for j, g, c in picks:
             if db.execute("UPDATE jobs SET state='ADMITTED', gpus=?, cpus=?, mem_mb=?, "
-                          "admit_ts=?, reason=NULL WHERE id=? AND state='PENDING'",
+                          "admit_ts=?, reason=NULL WHERE id=? AND state='PENDING' "
+                          # not if gq set changed it since it was read: the next tick
+                          "AND gpu_ids IS ? AND mode IS ? AND mem_mb IS ? AND cores IS ?",
                           (",".join(map(str, g)), ",".join(map(str, sorted(c))),
-                           j["mem_mb"], now, j["id"])).rowcount:
+                           j["mem_mb"], now, j["id"], *asked[j["id"]])).rowcount:
                 store.event(db, "ADMIT", j["id"], gpus=",".join(map(str, g)))
 
     # ---- helpers: wrap.py <what> as the owner, collected in a later tick
@@ -1665,7 +1715,7 @@ class Scheduler:
                     self.notes[key[1]] = h["ctx"] + self.notes.get(key[1], [])
                 continue
             handler = {"read-exit": self.got_exits, "check": self.got_checks,
-                       "recover": self.got_recovered}.get(key[0])
+                       "boxes": self.got_boxes, "recover": self.got_recovered}.get(key[0])
             if handler:
                 self.phase(key[0], handler, h["ctx"], ans)
 
@@ -1673,6 +1723,45 @@ class Scheduler:
         for jid, good in zip(ids, ans if isinstance(ans, list) else []):
             if good is True:
                 self.db.execute("UPDATE jobs SET trig_ok=1 WHERE id=? AND trig_ok=0", (jid,))
+
+    # ---- Docker: whose container is a GPU process in?
+    def find_boxes(self, running, pids):
+        """pids: GPU processes of no job. For those in a Docker container, ask
+        each user with running jobs whether one of them started it: a helper
+        that runs as that user asks Docker (never this daemon). A container
+        that nobody claims is asked again after 30 s, 60 s, ... up to 1 h."""
+        ids = {gpu.box(pid) for pid in pids} - {None}
+        self.asked = {k: v for k, v in self.asked.items() if k[0] in ids}
+        now, by_uid = time.monotonic(), {}
+        for j in running:
+            by_uid.setdefault(j["uid"], []).append(j)
+        for uid, js in by_uid.items() if ids else ():
+            todo = sorted(c for c in ids if self.asked.get((c, uid), (0, 0))[0] <= now)[:256]
+            if not todo or ("boxes", uid) in self.helpers:
+                continue
+            for c in todo:
+                delay = min(3600, 2 * self.asked.get((c, uid), (0, 15))[1])
+                self.asked[c, uid] = (now + delay, delay)
+            data = {"ids": todo, "jobs": [[j["id"], j["pid"], self.unit(j) if self.system
+                                           else None] for j in js]}
+            try:
+                self.start_helper(("boxes", uid), "boxes", uid, data, [j["id"] for j in js])
+            except Exception as e:  # noqa: BLE001 - its containers stay foreign for now
+                print(f"[gpuq] containers of uid {uid}: {e!r}", file=sys.stderr, flush=True)
+
+    def got_boxes(self, ids, ans):
+        """{container id: job id}: recorded for running jobs of the asked user
+        (ids) only, and never for a container that another job already has."""
+        if not isinstance(ans, dict):
+            return
+        rows = self.mine("state='RUNNING'")
+        taken = {c for j in rows for c in boxes_of(j)}
+        for j in rows:
+            new = [c for c, jid in ans.items() if type(jid) is int and jid == j["id"] in ids
+                   and re.fullmatch("[0-9a-f]{64}", c) and c not in taken]
+            if new:
+                self.db.execute("UPDATE jobs SET boxes=? WHERE id=? AND state='RUNNING'",
+                                (",".join((boxes_of(j) + new)[-15:]), j["id"]))
 
     # ---- triggers: checked by a helper that runs as the owner, never blocking the loop
     def check_triggers(self):
@@ -2030,6 +2119,7 @@ class Scheduler:
             dead = gpu.liveness(j["pid"], j["pstart"]) == "dead"
         if not dead:
             return False
+        self.dead.add(j["pid"])
         if self.system:
             return True
         return not gpu.session_alive(j["pid"])
@@ -2047,6 +2137,8 @@ class Scheduler:
                 if jid is not None:
                     per.setdefault(jid, {}).setdefault(d["index"], 0)
                     per[jid][d["index"]] += mem
+        self.phase("containers", self.find_boxes, running,
+                   [pid for pid, jid in job_of.items() if jid is None])
         # CPU time: system mode reads the unit's own cgroup (every process of
         # the job, D6-2); otherwise, or if that cannot be read, a scan of
         # /proc by session, at most every 30 s.
@@ -2059,19 +2151,22 @@ class Scheduler:
         for j in running:
             peak = max(per.get(j["id"], {}).values(), default=0)
             used = unit_cpu.get(j["id"])
+            used = cpu.get(j["pid"], 0) if used is None else used
             self.safe(j, "measure", self.db.execute,
                       "UPDATE jobs SET peak_mb=MAX(COALESCE(peak_mb,0),?), "
                       "cpu_s=MAX(COALESCE(cpu_s,0),?) WHERE id=?",
-                      (peak, cpu.get(j["pid"], 0) if used is None else used, j["id"]))
+                      (peak, used + sum(map(gpu.box_cpu, boxes_of(j))), j["id"]))
 
     def reap(self):
         """Jobs whose leader ended: read their exit files, through one read-exit
         helper per user (as that user), collected in a later tick."""
         reading = {jid for (what, _), h in self.helpers.items() if what == "read-exit"
                    for jid in h["ctx"]}
-        by_uid = {}
+        by_uid, self.dead = {}, set()
         for j in self.mine("state='RUNNING'"):
-            if j["id"] not in reading and self.safe(j, "reap", self.ended, j):
+            if j["id"] in reading:
+                self.dead.add(j["pid"])
+            elif self.safe(j, "reap", self.ended, j):
                 by_uid.setdefault(j["uid"], []).append(j)
         for uid, js in by_uid.items():
             if ("read-exit", uid) in self.helpers:
@@ -2195,7 +2290,7 @@ class Scheduler:
         if self.db.execute(
                 "UPDATE jobs SET state='PENDING', attempt=attempt+1, oom_retried=1, avoid=?, mem_mb=?, "
                 "gpus=NULL, cpus=NULL, pid=NULL, pgid=NULL, start_ts=NULL, admit_ts=NULL, "
-                "exitf=NULL, reason='retry after OOM' WHERE id=? AND state='RUNNING'",
+                "exitf=NULL, boxes=NULL, reason='retry after OOM' WHERE id=? AND state='RUNNING'",
                 (avoid, mem, j["id"])).rowcount:
             store.event(self.db, "RETRY", j["id"], cause="OOM", change=change)
 
@@ -2236,7 +2331,7 @@ class Scheduler:
         n = self.counts()
         if (n.get("PENDING") or n.get("ADMITTED") or self.helpers or self.notes
                 or self.launching or self.recovering or self.launch_done or self.want
-                or self.showing or self.stopping):
+                or self.showing or self.stopping or self.dead):
             return env_float("GPUQ_TICK_BUSY", 3)
         if n.get("RUNNING"):
             return env_float("GPUQ_TICK_RUN", 10)
@@ -2278,6 +2373,26 @@ class Scheduler:
         self.db.execute("DELETE FROM events WHERE uid IS NULL AND n < (SELECT MAX(n) FROM "
                         "events) - 100000")  # rows from before R6-3 with no owner
 
+    def wait_fds(self):
+        """The fds that wake the loop: one pidfd per running job, helper and
+        start in progress. The pidfd of a process that ended stays readable
+        for ever, so poll() would return at once, again and again: the pidfd
+        of a job that is no longer RUNNING (cancelled: got_exits never sees
+        it) is closed here, and one whose end reap has already seen is left
+        out (its helper's fd, or the next timed tick, goes on with it)."""
+        rows = self.mine("state='RUNNING'")
+        for pid in set(self.pidfds) - {j["pid"] for j in rows}:
+            os.close(self.pidfds.pop(pid))
+        for j in rows:
+            if j["pid"] and j["pid"] not in self.pidfds:
+                self.watch(j)
+        fds = {fd for pid, fd in self.pidfds.items() if pid not in self.dead}
+        fds |= {h["fd"] for h in self.helpers.values()} | {L["fd"] for L in
+                                                          self.launching.values()}
+        if self.showing:
+            fds.add(self.showing["fd"])
+        return fds - {None}
+
     def serve(self, tick_s=None, extra_fds=()):
         """Main loop. Between ticks it sleeps in poll() on: a wake-up pipe
         (SIGTERM, the socket server), the private wake FIFO (gq commands write to
@@ -2306,21 +2421,16 @@ class Scheduler:
             except Exception as e:  # keep the daemon alive; jobs are independent
                 print(f"[gpuq] tick error: {e!r}", file=sys.stderr, flush=True)
             self.last_tick_s = time.monotonic() - t0
+            fds = set()
             try:
-                for j in self.mine("state='RUNNING'"):
-                    if j["pid"] and j["pid"] not in self.pidfds:
-                        self.watch(j)
+                fds = self.wait_fds()
                 wait = tick_s or self.next_wait()
             except Exception as e:  # noqa: BLE001
                 print(f"[gpuq] loop error: {e!r}", file=sys.stderr, flush=True)
                 wait = 1.0
             try:
                 poll = select.poll()
-                for fd in set(waits) | set(self.pidfds.values()) | \
-                        {h["fd"] for h in self.helpers.values() if h["fd"] is not None} | \
-                        {L["fd"] for L in self.launching.values() if L["fd"] is not None} | \
-                        ({self.showing["fd"]} if self.showing and self.showing["fd"] is not None
-                         else set()):
+                for fd in set(waits) | fds:
                     poll.register(fd, select.POLLIN)
                 poll.poll(wait * 1000)
             except (InterruptedError, ValueError, OSError):

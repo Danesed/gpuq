@@ -8,10 +8,14 @@ Phases:
   idle  - daemon running, no jobs
   load  - 8 running jobs + 50 queued jobs that do not fit (so the daemon
           keeps checking them every few seconds)
+  after - every job was cancelled, the running ones too: idle again
+With --system the daemon runs in system mode (its socket, one unit per job),
+as this user and with a fake service manager (tests/fake_systemd.py): the
+cost of the real one is not in the numbers.
 Then the daemon is stopped and the time of one tick with the same state is
 measured in this process.
 
-Usage: python scripts/footprint.py [--seconds 60] [--json out.json]
+Usage: python scripts/footprint.py [--system] [--seconds 60] [--json out.json]
 
 It always stops its daemon (by its explicit PID) and the daemon's jobs, and
 removes its temporary folder: on success, on an error, on Ctrl-C and on
@@ -30,6 +34,7 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FAKE = os.path.join(ROOT, "tests", "fake_nvidia_smi.py")
+FAKE_SD = os.path.join(ROOT, "tests", "fake_systemd.py")
 sys.path.insert(0, ROOT)
 
 
@@ -73,6 +78,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--seconds", type=float, default=60)
     ap.add_argument("--json")
+    ap.add_argument("--system", action="store_true", help="system mode, without root")
     a = ap.parse_args(argv)
     # SIGTERM and SIGHUP (e.g. `timeout`, a closed terminal) unwind through
     # the finally below, as Ctrl-C does
@@ -143,6 +149,24 @@ def own_processes(tmp):
     return out
 
 
+def tick_ms(sched):
+    """The time of one scheduling pass over the same jobs, in this process.
+    The daemon is stopped meanwhile (SIGSTOP), so that only one pass runs."""
+    os.kill(DAEMON["p"].pid, signal.SIGSTOP)
+    try:
+        s = sched.Scheduler(system=False)
+        s.tick()
+        ts = []
+        for _ in range(10):
+            t0 = time.perf_counter()
+            s.tick()
+            ts.append(time.perf_counter() - t0)
+    finally:
+        os.kill(DAEMON["p"].pid, signal.SIGCONT)
+    ts.sort()
+    return {"median": round(1000 * ts[len(ts) // 2], 1), "max": round(1000 * ts[-1], 1)}
+
+
 def run(a, tmp):
     os.chmod(tmp, 0o700)
     state = os.path.join(tmp, "smi.json")
@@ -155,16 +179,23 @@ def run(a, tmp):
                GPUQ_SYSTEM_MARKER=os.path.join(tmp, "no_marker"))  # private mode, also on a host with gpuq installed
     for k in ("GPUQ_SHARED", "GPUQ_SYSTEM", "GPUQ_TICK"):
         env.pop(k, None)
+    if a.system:
+        for name in ("systemd-run", "systemctl"):
+            os.symlink(FAKE_SD, os.path.join(tmp, name))
+        env.update(GPUQ_SYSTEMD_RUN=os.path.join(tmp, "systemd-run"),
+                   GPUQ_SYSTEMCTL=os.path.join(tmp, "systemctl"))
     os.environ.update(env)
     from gpuq import api, sched, store
     db = store.connect()
     store.set_config(db, "daemon_core", "none")
     DAEMON["db"] = db
-    d = DAEMON["p"] = subprocess.Popen([sys.executable, "-m", "gpuq", "serve"], env=env,
+    d = DAEMON["p"] = subprocess.Popen([sys.executable, "-m", "gpuq", "serve"],
+                                       env=dict(env, GPUQ_SYSTEM="1") if a.system else env,
                                        cwd="/", stdout=subprocess.DEVNULL,
                                        stderr=subprocess.DEVNULL, start_new_session=True)
     print(f"[footprint] daemon pid {d.pid}", file=sys.stderr, flush=True)
-    out = {"python": sys.version.split()[0], "seconds_per_phase": a.seconds}
+    out = {"mode": "system" if a.system else "private", "python": sys.version.split()[0],
+           "seconds_per_phase": a.seconds}
     if os.environ.get("GPUQ_FOOTPRINT_FAIL") == "1":
         raise RuntimeError("forced failure (GPUQ_FOOTPRINT_FAIL=1)")
     time.sleep(3)  # start-up
@@ -182,19 +213,17 @@ def run(a, tmp):
     out["queued"] = db.execute("SELECT COUNT(*) FROM jobs WHERE state='PENDING'"
                                ).fetchone()[0]
     out["load"] = measure(d.pid, a.seconds)
+    if not a.system:
+        out["tick_ms"] = tick_ms(sched)
+    ids = [r[0] for r in db.execute("SELECT id FROM jobs ORDER BY state='RUNNING'")]
+    for jid in ids:  # the queued ones first: none of them starts meanwhile
+        api.call("cancel", id=jid, grace=2)
+    time.sleep(3)
+    out["after"] = measure(d.pid, a.seconds)
+    out["targets_met"] = all(out[k]["rss_mb"] < 50 and out[k]["cpu_pct"] < 0.5
+                             for k in ("idle", "after"))
     os.kill(d.pid, signal.SIGTERM)
     d.wait(10)
-    s = sched.Scheduler(system=False)
-    s.tick()
-    ts = []
-    for _ in range(10):
-        t0 = time.perf_counter()
-        s.tick()
-        ts.append(time.perf_counter() - t0)
-    ts.sort()
-    out["tick_ms"] = {"median": round(1000 * ts[len(ts) // 2], 1),
-                      "max": round(1000 * ts[-1], 1)}
-    out["targets_met"] = out["idle"]["rss_mb"] < 50 and out["idle"]["cpu_pct"] < 0.5
     print(json.dumps(out, indent=1))
     if a.json:
         with open(a.json, "w") as f:

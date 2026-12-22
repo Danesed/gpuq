@@ -651,7 +651,7 @@ def never_fits(db, mem_mb, ngpus, pins):
     if len(allowed) < ngpus:
         raise UserError(f"this job can never fit: it asks for {ngpus} GPU(s), and only "
                         f"{len(allowed)} are allowed{' among --gpu-ids ' + pins if pins else ''}"
-                        " (see gq config)")
+                        " (see gq gpus)")
     hr = sched.headroom(db, gpus)
     cap = sorted((gpus[g]["total"] - hr.get(g, 0) for g in allowed), reverse=True)
     if mem_mb and cap[ngpus - 1] < mem_mb:
@@ -691,45 +691,68 @@ def own(db, ctx, jid, admin_ok=False):
     return r
 
 
-def set_job(db, ctx, id, prio=None, gpu_ids=None, mode=None, est=None):
-    """Change a queued job. A running job only accepts a new estimate."""
-    r = own(db, ctx, id)
-    if (prio is not None or gpu_ids is not None or mode) and r["state"] not in QUEUED:
-        raise UserError(f"job {id} is {r['state']}: only queued jobs can change "
-                        "(running jobs are never moved)")
-    if est and r["state"] not in QUEUED + ("RUNNING",):
-        raise UserError(f"job {id} is {r['state']}")
+def set_job(db, ctx, id, prio=None, gpu_ids=None, mode=None, est=None, mem=None, cores=None):
+    """Change a queued job: every given field, or none if one is refused. A
+    running job only accepts a new estimate."""
+    r, new = own(db, ctx, id), {}
     if prio is not None:
-        prio = bounded(prio, -MAX_PRIO, MAX_PRIO, "priority")
-        check_prio(db, ctx, prio)
-        db.execute("UPDATE jobs SET prio=? WHERE id=?", (prio, id))
+        new["prio"] = bounded(prio, -MAX_PRIO, MAX_PRIO, "priority")
+        check_prio(db, ctx, new["prio"])
     if gpu_ids is not None:
-        pins = pin_spec(gpu_ids)
+        new["gpu_ids"] = pins = pin_spec(gpu_ids)
         if pins and len(ints(pins)) < r["ngpus"]:
             raise UserError(f"job {id} needs {r['ngpus']} GPUs; give at least that many")
-        db.execute("UPDATE jobs SET gpu_ids=? WHERE id=?", (pins, id))
     if mode:
         if mode not in ("shareable", "reserved"):
             raise UserError("mode must be shareable or reserved")
-        db.execute("UPDATE jobs SET mode=? WHERE id=?", (mode, id))
+        new["mode"] = mode
+    if mem is not None:
+        new["mem_mb"], new["learn"] = mem_of(mem), 0
+    if cores is not None:
+        new["cores"] = bounded(cores, 0, 1024, "--cores")
+    states = QUEUED if new else QUEUED + ("RUNNING",)
     if est:
-        db.execute("UPDATE jobs SET est_s=? WHERE id=?", (dur_of(est), id))
-    if prio is not None or gpu_ids is not None or mode or est:  # nothing asked: no event
-        store.event(db, "SET", id, by=ctx.user, uid=ctx.uid, prio=prio, gpu_ids=gpu_ids,
-                    mode=mode, est=est)
+        new["est_s"] = dur_of(est)
+    if not new:
+        return {"id": id}
+    if "gpu_ids" in new or "mem_mb" in new:
+        never_fits(db, new.get("mem_mb", r["mem_mb"]), r["ngpus"], new.get("gpu_ids", r["gpu_ids"]))
+    change_queued(db, id, new, states)
+    store.event(db, "SET", id, by=ctx.user, uid=ctx.uid, prio=prio, gpu_ids=gpu_ids,
+                mode=mode, est=est, mem=mem, cores=cores)
     return {"id": id}
 
 
-def move(db, ctx, id, before=None, after=None):
-    """Put a queued job just before or after another queued job of the same
-    priority. Plain users move their job only relative to their own jobs
-    (moving ahead of another user's job is what priority and operators do)."""
+def change_queued(db, id, new, states=QUEUED):
+    """Write the new values, only if the job is still in one of states: the
+    scheduler may start it at any moment."""
+    if not db.execute(f"UPDATE jobs SET {', '.join(k + '=?' for k in new)} WHERE id=? AND "
+                      f"state IN ({','.join('?' * len(states))})",
+                      (*new.values(), id, *states)).rowcount:
+        raise UserError(f"job {id} is {get(db, id)['state']}: only queued jobs can change "
+                        "(running jobs are never moved)")
+
+
+def move(db, ctx, id, before=None, after=None, first=False, last=False):
+    """Put a queued job just before or after another queued job, or first or
+    last among your own queued jobs. It takes the priority of its new place,
+    since priority comes before position. Plain users move their job only
+    relative to their own jobs (moving ahead of another user's job is what
+    priority and operators do)."""
+    r = own(db, ctx, id)
+    if first or last:
+        mine = db.execute("SELECT * FROM jobs WHERE state IN ('PENDING','HELD') AND uid=? AND "
+                          "id!=? ORDER BY prio DESC, seq", (ctx.uid, id)).fetchall()
+        at = lambda x: (-x["prio"], x["seq"])  # noqa: E731
+        if not mine or (at(r) < at(mine[0]) if first else at(r) > at(mine[-1])):
+            return {"id": id}  # it is there already
+        before, after = (mine[0]["id"], None) if first else (None, mine[-1]["id"])
     other_id = before if before is not None else after
     if other_id is None:
-        raise UserError("give before or after")
+        raise UserError("give before, after, first or last")
     if int(other_id) == int(id):
         raise UserError(f"job {id} cannot move relative to itself")
-    r, other = own(db, ctx, id), get(db, other_id)
+    other = get(db, other_id)
     if other["uid"] != ctx.uid and not ctx.admin:
         raise UserError(f"job {other_id} belongs to {other['user']}: you can move your job "
                         "only before or after your own jobs (ask an operator)")
@@ -737,19 +760,24 @@ def move(db, ctx, id, before=None, after=None):
         if x["state"] not in QUEUED:
             raise UserError(f"job {x['id']} is {x['state']}: only queued jobs can move")
     if r["prio"] != other["prio"]:
-        raise UserError(f"jobs {id} and {other_id} have different priority "
-                        f"({r['prio']} vs {other['prio']}). First run: "
-                        f"gq set {id} --prio {other['prio']}")
-    seqs = [s for (s,) in db.execute(
-        "SELECT seq FROM jobs WHERE state IN ('PENDING','HELD') AND prio=? AND id!=? "
-        "ORDER BY seq", (r["prio"], id))]
-    i = seqs.index(other["seq"])
-    if before is not None:
-        new = (seqs[i - 1] + seqs[i]) / 2 if i > 0 else seqs[i] - 1
-    else:
-        new = (seqs[i] + seqs[i + 1]) / 2 if i + 1 < len(seqs) else seqs[i] + 1
-    db.execute("UPDATE jobs SET seq=? WHERE id=?", (new, id))
-    store.event(db, "MOVE", id, by=ctx.user, uid=ctx.uid, before=before, after=after)
+        check_prio(db, ctx, other["prio"])
+    for _ in range(2):
+        q = db.execute("SELECT id, seq FROM jobs WHERE state IN ('PENDING','HELD') AND prio=? "
+                       "AND id!=? ORDER BY seq, id", (other["prio"], id)).fetchall()
+        i = [x["id"] for x in q].index(other["id"]) + (before is None)  # the place in q
+        lo = q[i - 1]["seq"] if i > 0 else q[0]["seq"] - 2
+        hi = q[i]["seq"] if i < len(q) else q[-1]["seq"] + 2
+        new = (lo + hi) / 2
+        if lo < new < hi:
+            break
+        # Every move halves a gap: after about 45 at one place no number is left
+        # between the two. Number these jobs again, in the same order, up to the
+        # last one's number (new jobs still come after them).
+        db.executemany("UPDATE jobs SET seq=? WHERE id=?",
+                       [(q[-1]["seq"] - n, x["id"]) for n, x in enumerate(reversed(q))])
+    change_queued(db, id, {"seq": new, "prio": other["prio"]})
+    store.event(db, "MOVE", id, by=ctx.user, uid=ctx.uid, before=before, after=after,
+                prio=other["prio"] if r["prio"] != other["prio"] else None)
     return {"id": id}
 
 
@@ -1022,14 +1050,20 @@ def bar_view(b, db, ctx):
     return b
 
 
-def snapshot(db, ctx, days=2.0):
-    """Everything a view needs: GPUs, jobs, forecast bars, settings."""
+VIEW_FINISHED = 1000  # finished rows a view reads at most
+
+
+def snapshot(db, ctx, days=2.0, finished=VIEW_FINISHED, cancelled=True):
+    """Everything a view needs: GPUs, jobs, forecast bars, settings. finished:
+    how many finished jobs at most (the newest, with the cancelled ones or
+    without; "ended" counts all of them): a view that shows none does not pay
+    for a thousand."""
     from . import gantt
     gpus = read_gpus_cached()
     now = time.time()
     pool, running, cpool = sched.live_pool(db, gpus)
     try:  # the forecast is optional: a failure shows no bars, never no snapshot
-        bars, foreign = gantt.forecast(db, gpus, now)
+        bars, foreign = gantt.forecast(db, gpus, now, finished=finished)
     except Exception as e:  # noqa: BLE001
         gpu.warn(f"forecast left out of the snapshot: {e!r}")
         bars = []
@@ -1054,7 +1088,8 @@ def snapshot(db, ctx, days=2.0):
             gpu.warn(f"GPU {g} left out of the snapshot: {e!r}")
     jobs = []
     days = min(max(float(days), 0.0), 30.0)
-    for r in sorted(view_rows(db, now - days * 86400), key=lambda r: r["id"]):
+    since = now - days * 86400
+    for r in sorted(view_rows(db, since, finished, cancelled), key=lambda r: r["id"]):
         try:  # one row never fails the snapshot (R8)
             d = job_dict(r, db, ctx)
             if r["id"] in run_by_id:
@@ -1065,21 +1100,25 @@ def snapshot(db, ctx, days=2.0):
     used_cores = set().union(*(store.parse_cpus(j["cpus"] or "") for j in running))
     return dict(now=now, me=whoami(db, ctx), config=config(db, ctx), gpus=cards, jobs=jobs,
                 bars=[bar_view(b, db, ctx) for b in bars],
+                ended=dict(
+                    count=db.execute("SELECT COUNT(*) FROM jobs WHERE end_ts > ?",
+                                     (since,)).fetchone()[0],
+                    failed_today=db.execute(
+                        "SELECT COUNT(*) FROM jobs WHERE end_ts > ? AND state='FAILED' AND "
+                        "uid=?", (now - 86400, ctx.uid)).fetchone()[0]),
                 cores=dict(pool=len(cpool), used=len(used_cores & cpool),
                            free=len(cpool - used_cores)))
 
 
-VIEW_FINISHED = 1000  # finished rows a view reads at most
-
-
-def view_rows(db, since, finished=VIEW_FINISHED):
+def view_rows(db, since, finished=VIEW_FINISHED, cancelled=True):
     """Rows for a view, read through indexes only (state, end_ts), never by a
     scan of the whole table: the live rows (bounded by max_queued per user)
     and the most recent finished ones that ended after `since`."""
     live = db.execute("SELECT * FROM jobs WHERE state IN ('PENDING','HELD','ADMITTED',"
                       "'STARTING','RUNNING')").fetchall()
-    done = db.execute("SELECT * FROM jobs WHERE end_ts > ? ORDER BY end_ts DESC LIMIT ?",
-                      (since, finished)).fetchall()
+    done = db.execute("SELECT * FROM jobs WHERE end_ts > ? "
+                      + ("" if cancelled else "AND state!='CANCELLED' ")
+                      + "ORDER BY end_ts DESC LIMIT ?", (since, finished)).fetchall()
     seen, out = set(), []
     for r in live + done:
         if r["id"] not in seen:
@@ -1088,9 +1127,13 @@ def view_rows(db, since, finished=VIEW_FINISHED):
     return out
 
 
-def jobs(db, ctx, all=False):
-    """gq ls: queued, running and recent jobs (all=True: the last 5000 too)."""
-    if all:
+def jobs(db, ctx, all=False, ids=None):
+    """gq ls: queued, running and recent jobs (all=True: the last 5000 too);
+    ids: these jobs only (gq wait)."""
+    if ids is not None:
+        rows = db.execute(f"SELECT * FROM jobs WHERE id IN ({','.join('?' * len(ids))}) "
+                          "ORDER BY id", ids).fetchall()
+    elif all:
         rows = db.execute("SELECT * FROM (SELECT * FROM jobs ORDER BY id DESC LIMIT 5000) "
                           "ORDER BY prio DESC, seq").fetchall()
     else:

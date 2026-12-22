@@ -24,10 +24,12 @@ and keeps its log. You think about experiments, not about queues.
 - It reads the real free GPU memory, so it respects processes that do not use gpuq.
 - It packs several jobs on one GPU by memory, and it learns how much memory each command needs.
 - It chains experiments: train → eval → summary, or "start when this file appears".
+- You change your mind later: the GPU, the priority and the place of queued jobs, one or many.
+- It follows jobs into Docker containers: their memory, and `gq cancel`.
 - Live views: `gq top` in the terminal and `gq ui` in the browser.
-- Light: about 22 MB of memory and almost no CPU (see [Footprint](#footprint)).
+- Light: 23 to 30 MB of memory and almost no CPU (see [Footprint](#footprint)).
 - Python 3.9 or newer, standard library only (the whole test suite runs on 3.9 and 3.12). One
-  optional extra each: `nvidia-ml-py`, `matplotlib`, `pyyaml`; TOML plans need Python 3.11, or
+  optional extra each: `matplotlib`, `pyyaml`; TOML plans need Python 3.11, or
   `tomli` on 3.9 and 3.10.
 
 ![web dashboard](docs/img/ui-light.png)
@@ -78,10 +80,12 @@ The scheduler starts by itself. You never start or stop a daemon by hand.
 
 ## The gpuq prefix
 
-`gpuq CMD …` queues `CMD` and then stands in for it until it ends. Every word after the gpuq
-options is your command, even one named like a gq command: `gpuq ls -l` runs `ls -l` (R8-D2).
-`gpuq -- CMD` ends the gpuq options explicitly. The management commands are under `gq`
-(`gq ls`, `gq top`, …); `gq CMD …` with a word that is no gq command also queues `CMD`.
+`gpuq CMD …` queues `CMD` and then stands in for it until it ends. The management commands are
+under `gq` (`gq ls`, `gq top`, …). A gq command typed after `gpuq` is never queued: `gpuq top`
+answers "did you mean: gq top" (R8-D2). To queue a program that has such a name, write `--`
+first: `gpuq -- ls -l`. `gq CMD …` with a word that is no gq command also queues `CMD`.
+
+A program that does not exist is refused at once, before the queue, by both names.
 
 - **Output.** The job's stdout and stderr are copied, byte for byte, to the stdout and stderr
   of `gpuq`. So `> log 2>&1`, `2> err`, `| tee`, `| grep` work as before. gpuq's own lines
@@ -171,7 +175,28 @@ A plan can also be YAML (with PyYAML), or a text file with one command per line
 A plan is queued all at once or not at all: if it would take you over the cap of 100 waiting
 jobs, nothing is queued and `gq plan` says so.
 
-**A sweep:** `for lr in 1e-3 3e-4 1e-4; do gq run -q python train.py --lr $lr; done`
+**A sweep, or the shards of one evaluation:** `{i}` is the item, `{n}` how many there are. All
+the jobs are queued, or none, and the range of their ids is printed:
+
+```sh
+gq run --array 1e-3,3e-4,1e-4 --name lr_{i} python train.py --lr {i}
+J=$(gq run -q --array 0-3 python eval.py --shard {i} --nshards {n})   # e.g. 14-17
+gq run --after $J python merge.py                                     # when all four succeeded
+```
+
+**Wait in a script:** `gq wait 14-17 && ./publish.sh`. It prints one line for each job that ends;
+the exit code is 0 if all succeeded, 1 if not, 124 after `--timeout 2h`. `--any` returns at the
+first end. It goes on through a restart or an upgrade of the scheduler.
+
+**What did my jobs really use?** `gq stats`: GPU hours, waits, failures, and for each kind of job
+the memory and the time asked and used, with the `--mem` to give next time:
+
+```
+RUNS  FAILED  GPU HOURS  ASKED   USED   TIME  NAME          NEXT TIME
+  30       -       79.4  22.0G   7.1G     3h  eval.py       --mem 9G is enough
+   3       -        5.9  24.0G  29.0G  2h46m  train.py      --mem 33G: it used more than it asked
+   5       2        5.2  64.0G  56.9G  1h38m  features.py   takes 1h38m, not 6h
+```
 
 **A timing run** that must be alone on its GPU: `gq run --mode reserved --require-idle python bench.py`
 
@@ -181,12 +206,24 @@ or when a log line appears: `gq run --when-log logs/status.log:^ALL_DONE$ python
 **Change your mind later** (queued jobs only; running jobs are never moved):
 
 ```sh
-gq set 14 --prio 5          # run it earlier
-gq set 14 --gpu-ids 2,3     # only on GPU 2 or 3
-gq set 14 --mode reserved
-gq move 14 --before 11      # reorder within the same priority (relative to your own jobs)
+gq set 14 --gpu 2 --prio 5      # on GPU 2, and earlier (also --mem, --cores, --mode, --est)
+gq set 14 --gpu any             # on any GPU again
+gq move 14 --first              # ahead of your other jobs (or --last, --before 11, --after 11)
 gq hold 14 / gq release 14 / gq cancel 14 / gq retry 14   # a retry with --log writes LOG.NEWID
 ```
+
+Each of them takes several jobs: ids (`14 15`), a range (`14-18`) or a name (`'lr_*'`). A
+range or a name means only your own jobs; `gq cancel` with a name lists them and asks first
+(`--yes` in a script). `gq set` and `gq move` print what changed and the new planned start:
+
+```
+$ gq set 'ab_lr*' --gpu 2 --prio 5
+#14 ab_lr1  priority 0 → 5 · GPU any → [2] · place 4 → 1 · starts ~14:32 (in 2h10m)
+#15 ab_lr2  priority 0 → 5 · GPU any → [2] · place 5 → 2 · starts ~17:32 (in 5h10m)
+```
+
+A job that moves next to another takes its priority, because priority comes before position.
+The same changes are in `gq top` (Enter on a job) and in `gq ui` (in the row of the job).
 
 **Be told when a job ends:** `gq notify --cmd 'notify-send "gpuq $GPUQ_JOB_ID $GPUQ_JOB_STATE"'`
 or `gq notify --url https://hooks.example/...` (a JSON POST). In system mode the hook runs as
@@ -200,6 +237,10 @@ running and queued jobs with their expected start or end, the newest finished on
 to type next. `gq ls` is the job list alone, `gq show ID` is one job, `gq help` lists the
 commands by task.
 
+Three or more queued jobs next to each other that differ only in the name (a sweep) share one
+line: `14-17  ◌ 4 queued  ev_s*of4`. `gq ls -a` shows each of them. In `gq top` and `gq ui` a
+key or a control on that line acts on all of them; `x`, or a click on "4 jobs", opens it.
+
 ![gq](docs/img/cli-home.png)
 
 AI agents and scripts: read [AGENTS.md](AGENTS.md) (the same text as `gq help agents`). The
@@ -208,8 +249,11 @@ tables are for people; `gq ls --json`, `gq show ID --json` and `gq status --json
 **`gq top`** — a live terminal view: the GPUs, the jobs that run or wait, and the timeline,
 in the look of a labstatus dashboard. Each GPU shows its load and memory as bars (green, yellow
 from 30 %, red from 70 %) and a sparkline of the last loads, with its jobs and the processes
-outside gpuq as a tree under it. Arrow keys select a job. `l` log, `h` hold/release, `c` cancel, `r` retry, `/` search,
-`f` shows the finished jobs (hidden at first), `t` hides the timeline, `?` lists every key, `q` quits.
+outside gpuq as a tree under it. Arrow keys select a job; the last line names the keys that work on it.
+**Enter** opens the card of a queued job: GPU, priority, memory, mode and place, changed with the arrows
+or by typing; Enter saves, Esc closes. **Space** marks several jobs, and the card and the keys then act on all of them.
+`l` log, `h` hold/release, `c` cancel, `r` retry, `/` search,
+`f` shows the finished jobs (hidden at first), `x` gives each job of a sweep its line, `t` hides the timeline, `?` lists every key, `q` quits.
 
 ![gq top](docs/img/top.png)
 
@@ -244,7 +288,8 @@ core pool; the last lane lists the jobs with no forecast (held, waiting for a tr
 failed dependency). The red line is now. Hover a bar for its details (its dependencies
 light up); click it to open the job. Windows: 1h, 6h, 24h, 3d, or fit; drag to pan,
 ctrl + wheel to zoom. Click a job for its details, live log, history and
-actions. Drag a queued job by its handle to reorder it. Other users' jobs are read-only
+actions. In the row of your queued jobs, choose the GPU and the priority; drag a job by its handle to
+another place; tick several jobs to change them together. Other users' jobs are read-only
 (the buttons are grey, and the tooltip says why). Light and dark themes. A short tour
 runs the first time; the `?` button shows it again.
 
@@ -456,6 +501,20 @@ The next run of the same script (same user) asks for that peak + 10 % + 512 MB, 
 well. The same history gives the cores and the duration. Until a command has a history, its
 GPU looks mostly reserved: that is this rule, not waste. Give `--mem` to skip it.
 
+### Docker
+
+A job may run its program in a container. Give the container a name:
+
+```sh
+gpuq --shell 'docker run --rm --name train --gpus device=$CUDA_VISIBLE_DEVICES IMAGE python train.py'
+```
+
+With the name, gpuq knows whose container a GPU process is in: its memory, its peak and
+its CPU time count for the job, and `gq cancel` stops the container too (`docker kill`, if it
+still runs after the grace time). Without it the container's memory counts as foreign, on top
+of what the job reserved, and after a cancel the container may go on. A helper that runs as you
+asks Docker; the daemon never does.
+
 ### CPU cores
 
 gpuq splits the CPU cores so that jobs do not share them:
@@ -526,7 +585,7 @@ square of the queue); later ones are listed as "not in the forecast".
 ### Lightweight by design
 
 - The scheduler never imports torch and never creates a CUDA context. It reads the GPUs with
-  NVML (`nvidia-ml-py`) when installed, else with `nvidia-smi`.
+  the driver's own library (NVML, `libnvidia-ml`), else with `nvidia-smi`.
 - It sleeps until something happens: a new job or a change wakes it at once, and so does a
   job's exit (pidfd). Otherwise it looks every 3 s while jobs wait, every 10 s while jobs run,
   and every 30 s when idle. When idle it does not even call the GPU driver.
@@ -537,7 +596,10 @@ square of the queue); later ones are listed as "not in the forecast".
   keeps at most 5000 rows (`gq caps --max-rows`); above that, the oldest finished ones go
   first. The event log keeps the last 10 000 events of each user (`gq caps --max-events`):
   one user's events never push out another user's, and operators' setting changes are kept.
-- The web server runs only while `gq ui` runs, and the page asks for data at most every 2 s.
+- The web server runs only while `gq ui` runs, and the page asks for data at most every 2 s
+  (compressed: it often comes through ssh).
+- A view gets only the jobs it shows. With 1000 finished jobs in the last two days, `gq top` gets
+  about 0.1 MB every 2 s, not 2 MB.
 
 ## Install (system mode)
 
@@ -668,27 +730,25 @@ is per user and per command.
 
 ## Footprint
 
-Measured with [scripts/footprint.py](scripts/footprint.py) (fake GPUs, `sleep` jobs, 60 s per
-phase, Python 3.12, pinned to 16 cores):
+Measured on 2026-12-22 with [scripts/footprint.py](scripts/footprint.py) (fake GPUs, `sleep` jobs,
+60 s per phase, Python 3.12, pinned to 16 cores). CPU is the share of one core; "+ children" adds
+the scheduler's child processes (`nvidia-smi`, helpers); memory is RSS:
 
-| Phase | Scheduler CPU (% of one core) | + its child processes (`nvidia-smi`) | Memory (RSS) |
-|---|---|---|---|
-| Idle (no jobs) | 0.03 % | 0.03 % | 21.8 MB |
-| Busy: 8 running + 50 queued jobs | 0.33 % | 2.2 % | 22.9 MB |
+| Phase | Private mode: CPU | + children | Memory | System mode: CPU | + children | Memory |
+|---|---|---|---|---|---|---|
+| Idle (no jobs) | under 0.01 % | under 0.01 % | 23.1 MB | 0.02 % | 0.05 % | 23.3 MB |
+| Busy: 8 running + 50 queued jobs | 0.40 % | 2.28 % | 24.2 MB | 0.37 % | 2.08 % | 27.1 MB |
+| Idle again: all of them cancelled | 0.02 % | 0.02 % | 24.3 MB | under 0.01 % | under 0.01 % | 29.9 MB |
 
-One scheduling pass with 58 jobs takes about 57 ms (median; maximum 63 ms). Measured again
-on 2026-12-09 after the round-9 changes (the UI on a Unix socket, byte-exact argv,
-environment and folder, the Python 3.9 fallbacks), pinned to cores 80-95.
+One scheduling pass with 58 jobs takes about 63 ms (median; maximum 65 ms).
 Raw numbers: [docs/footprint.json](docs/footprint.json).
 
 The idle targets were: under 50 MB of memory and under 0.5 % of one core. The busy numbers
 include two calls per pass of the fake `nvidia-smi` (a Python script, slower than the real
-one), which is most of the pass time and of the child CPU. With `nvidia-ml-py` installed, a GPU
-read is a library call instead of a new process.
-The script runs private mode. In system mode each helper is also a `systemd-run --wait`
-process and a short unit (one per user when jobs end, per notification batch, and per trigger
-check, at most every 10 s per user); its cost is mostly in the service manager and was not
-measured here (it needs root).
+one), which is most of the pass time and of the child CPU. On a machine with the driver's
+library (NVML), a GPU read is a library call instead of a new process.
+System mode was measured without root, with a fake service manager: the cost of the real
+systemd (a short unit for each helper) is not in the numbers.
 
 ## Reference
 
@@ -696,13 +756,17 @@ measured here (it needs root).
 |---|---|
 | `gpuq [options] CMD…` | Queue a command and behave like it (output, exit code, signals). |
 | `gq run [options] CMD…` | Queue a command (`gq submit` is the same). Prints the id. |
+| `gq run --array ITEMS … {i}` | One job per item (`0-3`, or `1e-4,3e-4`). Prints the range of ids. |
+| `gq wait ID… [--any] [--timeout T]` | Wait until the jobs ended; exit 0 if all succeeded. |
+| `gq stats [--days N] [--json]` | What your jobs asked for and used: GPU hours, waits, memory, time. |
 | `gq plan FILE [--chain]` | Queue all jobs of a `.toml`, `.yaml` or `.txt` plan. |
 | `gq`, `gq status [-v] [--json]` | The GPUs and the jobs at a glance. `-v`: the full GPU memory table (free, reserved, headroom, available). |
 | `gq help [COMMAND\|all\|agents]`, `gpuq help` | The commands by task; with COMMAND, its options; `all`: every command, one per line; `agents`: the guide for AI agents ([AGENTS.md](AGENTS.md)). A first word that is no gq command and no program on your PATH is refused, not queued. |
 | `gq ls [-a] [-m] [--json]` (or `gq list`) | List jobs (all / only mine). |
 | `gq show ID [-v] [--json]`, `gq logs ID [-n N]` | One job (`-v`: every stored field); the log. |
-| `gq cancel`, `hold`, `release`, `retry` ID… | Act on your jobs. |
-| `gq set ID [--prio] [--gpu-ids] [--mode] [--est]`, `gq move ID --before/--after ID` | Change queued jobs. |
+| `gq cancel`, `hold`, `release`, `retry` ID… | Act on your jobs. An ID is `14`, a range `14-18` or a name `'lr_*'` (also below). |
+| `gq set ID… [--gpu] [--prio] [--mem] [--cores] [--mode] [--est]` | Change queued jobs (`--est`: also running ones). |
+| `gq move ID… --first`, `--last`, `--before ID`, `--after ID` | Reorder your queued jobs. |
 | `gq gantt`, `gq top`, `gq ui`, `gq events` | Views. |
 | `gq gpus [LIST]`, `gq cores [POOL] [--reserve SET]`, `gq headroom [SPEC]` | Shared settings. |
 | `gq details [owner\|all]` | Who sees other users' commands and folders (operators change it). |
@@ -715,10 +779,10 @@ measured here (it needs root).
 `gq run` options: `--mem 40G` (peak per GPU), `--gpus N`, `--gpu-ids 2,3`,
 `--mode shareable|reserved`, `--require-idle`, `--cores N`, `--cores-flex`, `--prio N`,
 `--after ID`, `--after-any ID`, `--when-file PATH`, `--when-log PATH:REGEX`, `--expect FILE`,
-`--est 3h`, `--name`, `--cwd`, `--log`, `--env K=V`, `--shell 'STRING'`, `--threads`,
+`--est 3h`, `--name`, `--cwd`, `--log`, `--array ITEMS`, `--env K=V`, `--shell 'STRING'`, `--threads`,
 `--keep-argv`, `--retry-oom`, `--hold`, `-q`.
 The command runs without a shell (exactly the words you typed) unless you use `--shell`.
-The `gpuq` prefix takes the same options (except `--log` and `--shell`), before the command.
+The `gpuq` prefix takes the same options (except `--log`, `--array` and `--shell`), before the command.
 
 Environment variables: `GPUQ_QUIET=1` (no status lines from the prefix), `GPUQ_HOME`
 (private folder, default `~/.gpuq`), `GPUQ_SOCKET` (system socket), `GPUQ_SYSTEM_MARKER`
@@ -785,7 +849,7 @@ shared GPU server where people want to queue experiments with no setup.
   queue, and see each other only as foreign GPU memory.
 - The prefix polls the scheduler about once a second, so a very short job pays up to a second
   of extra latency.
-- Tested with a fake `nvidia-smi` and a fake NVML. The privilege switch to another user is
+- Tested with a fake `nvidia-smi` and a fake NVML library. The privilege switch to another user is
   checked for its order and refusals, and the rest of another user's path runs in the tests
   with a simulated second user; the real switch needs root to test. The footprint numbers
   come from a fake GPU; check them once on a loaded GPU host.
@@ -809,6 +873,10 @@ shared GPU server where people want to queue experiments with no setup.
   runs without your environment and must find the same file.
 - In private mode a process that starts its own session (`setsid`, a daemon) leaves the job:
   `gq cancel` does not stop it. System mode follows it (the unit's cgroup).
+- Docker: the job is as long as its `docker` command. A container started with `docker run -d`,
+  or left behind when its client is killed (`timeout 1h docker run ...`: put `timeout` inside
+  the container instead), counts as foreign. A container does not get the job's cores by
+  itself (`--cpuset-cpus`).
 - Triggers are polled (every few seconds), not file events; `--when-log` searches the last
   4 MiB of the log only.
 - Ports are checked as well as can be done from outside: the "port in use" test connects to

@@ -156,6 +156,23 @@ def test_ui_api_and_actions(env, ui):
     assert ui("/api/state")[1]["prefs"]["tour_seen"] is True
 
 
+def test_ui_changes_many_jobs_at_once(env, ui):
+    a, b, c = (env.submit("--mem", "1G", "--hold", "--name", n, "--", "true") for n in "abc")
+    assert ui("/api/jobs/set", {"ids": [b, c], "gpu_ids": "2", "prio": 4, "mem": "3G"})[0] == 200
+    assert [(env.job(j)["gpu_ids"], env.job(j)["prio"], env.job(j)["mem_mb"]) for j in (a, b, c)] \
+        == [(None, 0, 1024), ("2", 4, 3072), ("2", 4, 3072)]
+    assert ui("/api/jobs/move", {"ids": [a, c], "first": True})[0] == 200
+    assert [j["id"] for j in sorted(ui("/api/state")[1]["jobs"],
+                                    key=lambda j: (-j["prio"], j["seq"]))] == [a, c, b]
+    code, err = ui("/api/jobs/set", {"ids": [99, a], "prio": 1})   # one refusal, the other done
+    assert code == 400 and "no job 99" in err["error"] and env.job(a)["prio"] == 1
+    assert "confirm" in ui("/api/jobs/cancel", {"ids": [a, b]})[1]["error"]
+    assert ui("/api/jobs/cancel", {"ids": [a, b], "confirm": True})[0] == 200
+    assert env.job(a)["state"] == env.job(b)["state"] == "CANCELLED"
+    for bad in ("1", ["1"], [True], [-1], None):
+        assert "list of job ids" in ui("/api/jobs/hold", {"ids": bad})[1]["error"]
+
+
 def test_ui_page_is_self_contained(env, ui):
     page = web.page_html()
     assert "http://" not in page and "https://" not in page
@@ -236,8 +253,9 @@ def test_tui_frames(env):
     for i in range(120):
         env.submit("--mem", "1G", "--hold", "--name", f"job{i}" * 5, "--", "true")
     snap = api.call("snapshot")
-    lines, ids = tui.frame(snap, sel=110, width=60, height=24)
+    lines, ids = tui.frame(snap, sel=110, width=60, height=24, folded=False)
     assert len(ids) == 120 and len(lines) == 24
+    assert tui.frame(snap, width=100, height=30)[1] == ids[:1]  # alike: one line
     mark = [t for t in lines if t.startswith("▸ ")]
     assert len(mark) == 1 and mark[0].split()[1] == str(ids[110])   # selection stays visible
     assert all(len(t) < 60 for t in lines)
@@ -273,6 +291,7 @@ def test_top_gpu_tree_and_sparkline():
                 foreign_used=3000, reserved=0, avail=38000, jobs=[6], reserved_by=[],
                 foreign=[dict(pid=4242, mem=3000, user="bob")])
     snap = dict(now=1_800_000_000, me=dict(user="alice", uid=1), gpus=[card], jobs=[job],
+                ended=dict(count=0, failed_today=0),
                 bars=[], cores=dict(pool=32, used=8, free=24), config=dict(gpus="all"))
     lines, _ = tui.frame(snap, width=120, height=40, hist={0: [0, 50, 100]}, timeline=False)
     gpu = next(t for t in lines if t.startswith("  GPU 0"))
@@ -292,23 +311,52 @@ def test_compact_ages():
         ["<1m", "7m", "4h", "4h12m", "3d5h"]
 
 
-def test_nvml_reader_with_fake_module(monkeypatch):
-    class H:
-        pass
-    nv = types.SimpleNamespace(
-        NVMLError=Exception, nvmlInit=lambda: None, nvmlDeviceGetCount=lambda: 1,
-        nvmlDeviceGetHandleByIndex=lambda i: H(),
-        nvmlDeviceGetMemoryInfo=lambda h: types.SimpleNamespace(total=80 << 30, free=60 << 30),
-        nvmlDeviceGetUtilizationRates=lambda h: types.SimpleNamespace(gpu=37),
-        nvmlDeviceGetUUID=lambda h: b"GPU-x",
-        nvmlDeviceGetComputeRunningProcesses=lambda h: [
-            types.SimpleNamespace(pid=7, usedGpuMemory=2 << 30)])
+class FakeNvml:
+    """The calls of libnvidia-ml that gpuq uses, filling the same C structures."""
+    def nvmlDeviceGetCount_v2(self, n):
+        n._obj.value = 2
+        return 0
+
+    def nvmlDeviceGetHandleByIndex_v2(self, i, h):
+        h._obj.value = i + 1
+        return 0 if i == 0 else 15  # GPU 1 is lost
+
+    def nvmlDeviceGetMemoryInfo(self, h, m):
+        m._obj.total, m._obj.free = 80 << 30, 60 << 30
+        return 0
+
+    def nvmlDeviceGetUUID(self, h, buf, size):
+        buf.value = b"GPU-x"
+        return 0
+
+    def nvmlDeviceGetUtilizationRates(self, h, u):
+        u._obj.gpu = 37
+        return 0
+
+    def nvmlDeviceGetComputeRunningProcesses_v3(self, h, n, buf):
+        if n._obj.value < 300:
+            return gpu.INSUFFICIENT_SIZE
+        buf[0].pid, buf[0].used = 7, 2 << 30
+        buf[1].pid, buf[1].used = 8, gpu.NO_VALUE
+        n._obj.value = 2
+        return 0
+
+
+def test_nvml_reader(monkeypatch):
     monkeypatch.delenv("GPUQ_NVSMI", raising=False)
-    monkeypatch.setitem(sys.modules, "pynvml", nv)
-    monkeypatch.setattr(gpu, "_NVML_READY", False)
-    g = gpu.read_gpus()
-    assert g == {0: dict(index=0, uuid="GPU-x", total=81920, free=61440, util=37,
-                         apps=[(7, 2048)])}
+    monkeypatch.setattr(gpu, "_NVML", FakeNvml())
+    assert gpu.read_gpus() == {0: dict(index=0, uuid="GPU-x", total=81920, free=61440, util=37,
+                                       apps=[(7, 2048), (8, 0)])}
+
+
+def test_nvml_failure_falls_back_to_nvidia_smi(env, monkeypatch):
+    class Old(FakeNvml):
+        nvmlDeviceGetComputeRunningProcesses_v3 = property()  # AttributeError: an old driver
+    smi = os.environ["GPUQ_NVSMI"]
+    monkeypatch.delenv("GPUQ_NVSMI")
+    monkeypatch.setattr(gpu, "nvsmi", lambda: smi)
+    monkeypatch.setattr(gpu, "_NVML", Old())
+    assert len(gpu.read_gpus()) == 4 and gpu._NVML is None  # the next read tries NVML again
 
 
 def test_doctor_reports_mode(env):

@@ -44,6 +44,10 @@ class Env:
             st["apps"].append({"gpu": g, "pid": pid, "mem": mb})
         self.write(st)
 
+    def program(self, name):
+        """A program on the jobs' PATH, for a job that is queued and never run."""
+        (self.tmp / "bin" / name).symlink_to("/bin/true")
+
     # gpuq
     def gq(self, *args):
         buf = io.StringIO()
@@ -119,6 +123,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     sched.TOPO.clear()     # caches of the process: each test starts fresh
     limits.CACHE.clear()
+    monkeypatch.setitem(ops._GPU_CACHE, "t", 0.0)
     monkeypatch.setattr(ops, "_plan_budget", {})  # refused-plan budgets are per test
     e = Env(tmp_path)
     db = store.connect()

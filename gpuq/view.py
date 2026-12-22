@@ -2,6 +2,7 @@
 and `gq show`. One look, little text: the state is a glyph and a colour, a
 column that says nothing is left out, and the last line says what to type
 next. Colour follows gantt.color_mode (none in a pipe or with NO_COLOR)."""
+import os
 import shutil
 import sys
 import textwrap
@@ -56,6 +57,53 @@ def sort_jobs(rows):
     return sorted(rows, key=key)
 
 
+FOLD = ("uid", "state", "prio", "gpu_ids", "mem_mb", "mode", "require_idle", "ngpus", "cores",
+        "after_ok", "after_any", "trig_ok")
+
+
+def pattern(names):
+    """(the names as one, with * for what differs; the length of their common start)."""
+    a = os.path.commonprefix(names)
+    b = os.path.commonprefix([n[len(a):][::-1] for n in names])[::-1]
+    return (names[0] if len(set(names)) == 1 else a + "*" + b), len(a)
+
+
+def fold(rows):
+    """One row for 3 or more queued (or held) jobs that are next to each other
+    and differ only in the name, as the jobs of a sweep: the first job's row,
+    with "ids" (all of them) and a name with * for what differs."""
+    out, group = [], []
+
+    def flush():
+        if len(group) < 3:
+            out.extend(group)
+        else:
+            out.append(dict(group[0], ids=[r["id"] for r in group], name=common(group)[0]))
+        group.clear()
+
+    def common(rs):
+        return pattern([r["name"].strip() for r in rs])
+    for r in rows:
+        if group and not (state_of(r) in ("queued", "held") and common(group + [r])[1] >= 3
+                          and all(r.get(k) == group[0].get(k) for k in FOLD)):
+            flush()
+        group.append(r)
+    flush()
+    return out
+
+
+def ids_of(r):
+    """The jobs of a row of fold()."""
+    return r.get("ids") or [r["id"]]
+
+
+def id_text(r):
+    ids = sorted(ids_of(r))
+    if len(ids) == 1:
+        return str(ids[0])
+    return f"{ids[0]}-{ids[-1]}" if ids[-1] - ids[0] == len(ids) - 1 else f"{ids[0]} +{len(ids) - 1}"
+
+
 def waits(reason):
     """The scheduler's reason, as a person would say it."""
     kind, _, what = reason.partition(": ")
@@ -82,7 +130,7 @@ def when_text(r, bar, now):
         if r["reason"]:
             bits.append(waits(r["reason"]))
     elif st == "held":
-        bits.append(f"held: gq release {r['id']}")
+        bits.append(f"held: gq release {id_text(r).split()[0]}")
     elif st == "done" and r.get("end_ts"):
         bits.append(f"ended {hm(r['end_ts'], now)}")
     elif st == "failed":
@@ -90,6 +138,55 @@ def when_text(r, bar, now):
     if r["prio"]:
         bits.append(f"prio {r['prio']}")
     return clean(" · ".join(bits))
+
+
+def ended(r):
+    """One line about a job that ended (gq wait)."""
+    how = state_of(r) + (f" after {run_time(r, r['end_ts'])}" if r["start_ts"] else "")
+    if r["state"] == "FAILED":
+        how += f": {r['reason'] or 'failed'}" + ("" if r.get("hidden") else f" (gq logs {r['id']})")
+    return clean(f"#{r['id']} {r['name'].strip()}: {how}")
+
+
+def places(snap):
+    """{id: place in the queue}, from 1, over every user's queued and held jobs."""
+    rows = [r for r in snap["jobs"] if r["state"] in ("PENDING", "HELD")]
+    return {r["id"]: k for k, r in enumerate(sorted(rows, key=lambda r: (-r["prio"], r["seq"])), 1)}
+
+
+def next_start(r, bar, now):
+    """When a queued job is planned to start, in a few words."""
+    if r["state"] not in ("PENDING", "HELD"):
+        return state_of(r) + (f" on GPU {r['gpus']}" if r["gpus"] else "")
+    if r["state"] == "HELD":
+        return f"held: gq release {r['id']}"
+    if bar and bar["start"]:
+        return "starts now" if bar["start"] - now < 5 else \
+            f"starts ~{hm(bar['start'], now)} (in {dur(bar['start'] - now)})"
+    return waits((bar or {}).get("reason") or r["reason"] or "") or "no planned start yet"
+
+
+def changed(ids, old, new):
+    """One line per job that gq set or gq move changed: what was, what is, and
+    its new planned start. old, new: snapshots before and after."""
+    was, now_ = ({j["id"]: j for j in s["jobs"]} for s in (old, new))
+    place = places(old), places(new)
+    bars = {b["id"]: b for b in new["bars"]}
+    rows = []
+    for jid in ids:
+        a, b = was.get(jid), now_.get(jid)
+        if not a or not b:
+            continue
+        pairs = [("priority", a["prio"], b["prio"]), ("GPU", gpu_text(a), gpu_text(b)),
+                 ("memory", mem_text(a), mem_text(b)), ("cores", a["cores"], b["cores"]),
+                 ("estimate", *(store.fmt_dur(x["est_s"]) if x["est_s"] else "-" for x in (a, b))),
+                 ("place", place[0].get(jid), place[1].get(jid))]
+        diff = [f"{k} {x} → {y}" for k, x, y in pairs if x != y and None not in (x, y)
+                and (b["state"] in ("PENDING", "HELD") or k == "estimate")]
+        rows.append((f"#{jid} {mid_cut(clean(b['name']).strip(), 32)}",
+                     " · ".join((diff or ["no change"]) + [next_start(b, bars.get(jid), new["now"])])))
+    wid = max((len(r[0]) for r in rows), default=0)
+    return "\n".join(f"{n:<{wid}}  {t}" for n, t in rows)
 
 
 def mem_text(r):
@@ -119,9 +216,11 @@ def run_time(r, now):
     return dur(t) if t >= 60 else f"{int(max(0, t))}s"
 
 
-def job_table(g, rows, bars, now, me, mode, sel=None):
-    """One line per job. USER is left out when every job is yours.
-    sel (gq top): a job id; its row is marked, and every row gets a gutter."""
+def job_table(g, rows, bars, now, me, mode, sel=None, marks=()):
+    """One line per row (a job, or similar queued jobs: fold). USER is left
+    out when every job is yours.
+    sel (gq top): the job id under the cursor; marks: the ids chosen with
+    space. Every row then gets a gutter for both."""
     bar = {}
     for b in bars:
         bar.setdefault(b["id"], b)
@@ -130,7 +229,8 @@ def job_table(g, rows, bars, now, me, mode, sel=None):
     data = []
     for r in rows:
         st = state_of(r)
-        data.append([str(r["id"]), f"{GLYPH.get(st, '?')} {st}", clean(r["name"]).strip(),
+        many = f"{len(ids_of(r))} " if len(ids_of(r)) > 1 else ""
+        data.append([id_text(r), f"{GLYPH.get(st, '?')} {many}{st}", clean(r["name"]).strip(),
                      gpu_text(r), mem_text(r), run_time(r, now)]
                     + ([clean(r["user"])] if others else [])
                     + [when_text(r, bar.get(r["id"]), now)])
@@ -151,8 +251,10 @@ def job_table(g, rows, bars, now, me, mode, sel=None):
         ln, x = g.line(), gut
         on = sel is not None and r["id"] == sel
         bg = SELBG if on and mode else None
-        if on:
-            g.text(ln, 0, "▸ " + " " * (g.w - 2), S(fg=ACCENT if mode else None, bg=bg, bold=True))
+        marked = any(i in marks for i in ids_of(r))
+        if on or marked:
+            g.text(ln, 0, ("▸" if on else " ") + ("■" if marked else " ")
+                   + " " * (g.w - 2 if on else 0), S(fg=ACCENT if mode else None, bg=bg, bold=True))
         for i in range(n):
             style = S(fg=GREY if faint else None, bg=bg)
             if i == 1 and mode:
@@ -277,17 +379,18 @@ def home(snap, color=None, w=None, finished=5, queued=8):
     g.line()
     gpu_lines(g, snap, mode)
     g.line()
-    if not rows:
+    if not rows and not snap["ended"]["count"]:
         g.text(g.line(), 0, "No jobs yet. Put gpuq in front of your command:")
         g.text(g.line(), 0, "  gpuq python train.py", S(bold=True))
         g.line()
         hint(g, "all commands: gq help   ·   recipes: gq examples", mode)
         return g.render(mode)
     run = [r for r in live if state_of(r) in LIVE]
-    wait = [r for r in live if state_of(r) not in LIVE]
+    wait = fold([r for r in live if state_of(r) not in LIVE])
+    hidden = sum(len(ids_of(r)) for r in wait[queued:])
     job_table(g, run + wait[:queued] + recent, snap["bars"], now, me, mode)
-    more = [f"{n} more {what}" for n, what in ((len(wait) - queued, "queued or held"),
-                                              (len(done) - len(recent), "finished")) if n > 0]
+    more = [f"{n} more {what}" for n, what in ((hidden, "queued or held"),
+                                              (snap["ended"]["count"] - len(recent), "finished")) if n > 0]
     if more:
         hint(g, "… " + " and ".join(more) + " jobs: gq ls -a", mode)
     g.line()
@@ -300,9 +403,10 @@ def listing(rows, snap, everything, color=None, w=None):
     mode, g = gantt.color_mode(color), Grid(w or width())
     used = {j["id"]: j.get("used") for j in snap["jobs"]}
     rows = sort_jobs([dict(r, used=used.get(r["id"])) for r in rows])
-    job_table(g, rows, snap["bars"], snap["now"], snap["me"]["user"], mode)
+    lines = rows if everything else fold(rows)
+    job_table(g, lines, snap["bars"], snap["now"], snap["me"]["user"], mode)
     g.line()
-    hint(g, counts(rows), mode)
+    hint(g, counts(rows) + ("" if lines == rows else "   (similar queued jobs on one line)"), mode)
     hint(g, ("" if everything else "active and last hour (all: gq ls -a)   ·   ")
          + "one job: gq show ID   ·   its log: gq logs ID", mode)
     return g.render(mode)

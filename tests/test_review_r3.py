@@ -181,6 +181,7 @@ def test_cuda_visible_devices_with_uuids_is_a_pin(env):
 
 def test_port_injection_is_noted_and_can_be_skipped(env):
     cmd = ["torchrun", "--nproc-per-node", "1", "train.py"]
+    env.program("torchrun")
     a = api.submit(cmd, hold=True)
     assert any("--master_port" in n and "--keep-argv" in n for n in a["notes"])
     assert store.load_spec(a["id"], os.getuid())["free_port"]

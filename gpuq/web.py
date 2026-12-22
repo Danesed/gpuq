@@ -15,6 +15,7 @@ strict Content-Security-Policy allows no inline script and no script from
 elsewhere, so even a missed escape cannot run code.
 """
 import base64
+import gzip
 import hashlib
 import json
 import os
@@ -28,7 +29,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
-from . import api, store
+from . import api, store, view
 from .ops import UserError
 
 WEB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
@@ -85,12 +86,25 @@ class UI:
             t, v = self.cache
             if time.time() - t >= 1.0:  # at most one snapshot per second
                 v = api.call("snapshot")
+                v["groups"] = [{"ids": r["ids"], "name": r["name"], "text": view.id_text(r)}
+                               for r in view.fold(view.sort_jobs(v["jobs"])) if "ids" in r]
                 self.cache = (time.time(), v)
         prefs = store.load_prefs()
         return dict(v, prefs={k: prefs.get(k) for k in
                               ("theme", "tour_seen", "default_gpus", "default_mode")})
 
     def act(self, path, body):
+        m = re.fullmatch(r"/api/jobs/(\w+)", path)
+        if m:  # one action on many jobs
+            ids = body.get("ids")
+            if not isinstance(ids, list) or not all(type(i) is int and i > 0 for i in ids):
+                raise UserError("ids must be a list of job ids")
+            if m.group(1) == "move":
+                api.move_jobs(ids, first=body.get("first") is True, last=body.get("last") is True,
+                              before=body.get("before"), after=body.get("after"))
+            else:
+                api.each(ids, lambda i: self.act(f"/api/job/{i}/{m.group(1)}", body))
+            return {"ids": ids}
         m = re.fullmatch(r"/api/job/(\d+)/(\w+)", path)
         if m:
             jid, action = int(m.group(1)), m.group(2)
@@ -103,7 +117,7 @@ class UI:
             if action == "retry":
                 return api.call("retry", id=jid)
             if action == "set":
-                keys = {"prio", "gpu_ids", "mode", "est"}
+                keys = {"prio", "gpu_ids", "mode", "est", "mem", "cores"}
                 return api.call("set_job", id=jid, **{k: v for k, v in body.items()
                                                       if k in keys})
             if action == "move":
@@ -148,7 +162,12 @@ def make_handler(ui, port):
 
         def send(self, code, body, ctype="application/json"):
             data = body.encode() if isinstance(body, str) else json.dumps(body).encode()
+            small = len(data) > 4096 and "gzip" in self.headers.get("Accept-Encoding", "")
+            if small:  # the page often comes through ssh: 2 MB of JSON every 2 s
+                data = gzip.compress(data, 1)
             self.send_response(code)
+            if small:
+                self.send_header("Content-Encoding", "gzip")
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "no-store")

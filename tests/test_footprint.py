@@ -5,6 +5,8 @@ import subprocess
 import sys
 import time
 
+import pytest
+
 from gpuq import api
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -53,15 +55,18 @@ def test_wakes_on_submit_and_exit_and_keeps_jobs_at_normal_priority(env):
         d.wait(10)
 
 
-def test_footprint_script(tmp_path):
+@pytest.mark.parametrize("mode", ("private", "system"))
+def test_footprint_script(tmp_path, mode):
     out = tmp_path / "fp.json"
     r = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "footprint.py"),
-                        "--seconds", "3", "--json", str(out)], capture_output=True, text=True,
-                       timeout=180)
+                        "--seconds", "3", "--json", str(out)] + ["--system"] * (mode == "system"),
+                       capture_output=True, text=True, timeout=180)
     assert r.returncode == 0, r.stderr
     import json
     d = json.loads(out.read_text())
-    assert d["running"] == 8 and d["queued"] == 50
-    for phase in ("idle", "load"):
+    assert d["mode"] == mode and d["running"] == 8 and d["queued"] == 50
+    for phase in ("idle", "load", "after"):
         assert d[phase]["rss_mb"] > 5 and d[phase]["cpu_pct"] >= 0
-    assert d["tick_ms"]["median"] > 0
+    assert d["after"]["cpu_pct"] < 5     # a loop that spins on an ended job takes a whole core
+    if mode == "private":
+        assert d["tick_ms"]["median"] > 0

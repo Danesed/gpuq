@@ -174,8 +174,8 @@ OPS = {
     "submit_many": (dict(COMMON, jobs=Jobs), MAX_PLAN_BYTES),
     "set_job": ({"id": ID, "prio": Int(-1000, 1000),
                  "gpu_ids": Either(Str(256), List(Int(0, 1023), 64, dedupe=True)),
-                 "mode": SHORT, "est": SIZE}, MAX_OTHER),
-    "move": ({"id": ID, "before": ID, "after": ID}, MAX_OTHER),
+                 "mode": SHORT, "est": SIZE, "mem": SIZE, "cores": Int(0, 1024)}, MAX_OTHER),
+    "move": ({"id": ID, "before": ID, "after": ID, "first": Bool, "last": Bool}, MAX_OTHER),
     "hold": ({"id": ID, "on": Bool}, MAX_OTHER),
     "cancel": ({"id": ID, "grace": Num(0, 60)}, MAX_OTHER),
     "retry": ({"id": ID}, MAX_OTHER),
@@ -184,7 +184,8 @@ OPS = {
     "set_config": ({"gpus": Str(256), "cores": Str(1024), "reserve": Str(1024),
                     "headroom": Str(256), "details": SHORT, "caps": Caps}, MAX_OTHER),
     "config": ({}, MAX_OTHER), "whoami": ({}, MAX_OTHER),
-    "snapshot": ({"days": Num(0, 366)}, MAX_OTHER), "jobs": ({"all": Bool}, MAX_OTHER),
+    "snapshot": ({"days": Num(0, 366), "finished": Int(0, 1000), "cancelled": Bool}, MAX_OTHER), "jobs": ({"all": Bool,
+              "ids": List(ID, 1000, dedupe=True)}, MAX_OTHER),
     "job_detail": ({"id": ID}, MAX_OTHER), "events": ({"n": Int(1, 10000)}, MAX_OTHER),
 }
 

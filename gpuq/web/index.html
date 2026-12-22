@@ -29,10 +29,12 @@
     <span class="hint" title="Drag to move in time. Ctrl + wheel to zoom. Double-click for 24 h. Hover a bar for details, click it to open the job.">drag to move · ctrl + wheel to zoom</span></h2>
     <div class="legend" id="legend"></div>
     <div id="ganttwrap"><svg id="gantt" width="100%" height="120"></svg></div></section>
-  <section id="jobsec"><h2>Jobs <span class="hint">click a job for its details and log · drag ⠿ to reorder your queued jobs</span></h2>
+  <section id="jobsec"><h2>Jobs <span class="hint">click a job for its details and log · your queued jobs: change GPU and priority in the row, drag ⠿ to reorder, tick several to change them together</span></h2>
+    <div id="bulk" class="actions act"></div>
     <div class="scrollx"><table id="jobs"><thead><tr>
       <th></th><th>ID</th><th>State</th><th>Name</th><th>User</th>
       <th title="The GPU it runs on. A lock: it has the GPU alone.">GPU</th>
+      <th title="Higher runs first">Priority</th>
       <th title="GPU memory: used / asked">Mem</th><th title="Run time">Time</th><th>Info</th></tr></thead><tbody></tbody></table></div></section>
 </main>
 <aside id="detail"></aside>

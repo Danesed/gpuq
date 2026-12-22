@@ -287,14 +287,20 @@ def test_r8_d1_env_applies_its_options_then_its_assignments_in_order(env, monkey
     assert out == b"1\n"
 
 
-def test_r8_d2_gpuq_runs_any_command_even_one_named_like_a_gq_command(env, monkeypatch):
-    from gpuq import cli
-    assert cli.is_prefix(["ls", "-l"], "gpuq") and cli.is_prefix(["--", "ls"], "gpuq")
-    assert cli.is_prefix(["top"], "gpuq") and cli.is_prefix(["--help"], "gpuq")
+def test_r8_d2_gpuq_neither_runs_nor_queues_a_gq_command_unless_told_to(env, monkeypatch):
+    """gpuq ls is ambiguous (gq's job list, or the program): it is refused with
+    both spellings. `--` always means the program."""
+    from gpuq import cli, proxy
+    seen = []
+    monkeypatch.setattr(proxy, "run", lambda cmd, kw, quiet=None: seen.append((cmd, kw["mem"]))
+                        or 0)
+    for argv in (["ls", "-l"], ["--mem", "8G", "ls", "-l"]):
+        with pytest.raises(SystemExit) as e:
+            cli.main(argv, name="gpuq")
+        assert "gq ls -l" in str(e.value) and "gpuq -- ls -l" in str(e.value)
+    assert not seen
+    cli.main(["--", "ls", "-l"], name="gpuq")
+    cli.main(["--mem", "8G", "--", "ls", "-l"], name="gpuq")
+    cli.main(["ls-files", "ls"], name="gpuq")  # only the first word counts
+    assert seen == [(["ls", "-l"], None), (["ls", "-l"], "8G"), (["ls-files", "ls"], None)]
     assert not cli.is_prefix(["ls"], "gq")  # gq keeps its management commands
-    seen = {}
-    from gpuq import proxy
-    monkeypatch.setattr(proxy, "run", lambda cmd, kw, quiet=None: seen.setdefault("cmd", cmd)
-                        and 0)
-    cli.main(["ls", "-l"], name="gpuq")
-    assert seen["cmd"] == ["ls", "-l"]

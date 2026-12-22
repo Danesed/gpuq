@@ -4,6 +4,7 @@
     python -I wrap.py read-exit    read exit files    (JSON answer on stdout)
     python -I wrap.py check        check triggers     (JSON answer on stdout)
     python -I wrap.py notify       run the user's notify hook
+    python -I wrap.py boxes        whose containers    (JSON answer on stdout)
 
 Input, on stdin: {"drop": {...}, "data": ...}. The daemon puts it in a sealed
 memory file (memfd) that it owns: it never writes to a pipe that a user's
@@ -328,6 +329,94 @@ def notify_one(prefs, info, timeout):
         urllib.request.urlopen(req, timeout=min(10, timeout)).close()
 
 
+# ---------------------------------------------------------------- Docker containers
+
+def docker_run(pid):
+    """(NAME, the arguments after it) if pid is a live `docker run --name NAME
+    ...` command, else None."""
+    try:
+        argv = [osread.shown(a) for a in osread.read_bytes(f"/proc/{pid}/cmdline").split(b"\0")]
+    except OSError:
+        return None
+    if os.path.basename(argv[0]) != "docker" or "run" not in argv:
+        return None
+    for i, arg in enumerate(argv[:-1]):
+        if arg == "--name":
+            return argv[i + 1], argv[i + 2:]
+        if arg.startswith("--name="):
+            return arg[7:], argv[i + 1:]
+    return None
+
+
+def docker(*args, env=None):
+    """The output lines of a docker command ([] if there is no docker)."""
+    exe = shutil.which("docker", path=(os.environ if env is None else env).get("PATH"))
+    if not exe:
+        return []
+    r = osread.run([exe, *args], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                   stderr=subprocess.DEVNULL, timeout=8)
+    return r.stdout.splitlines()
+
+
+def owned(ids, runs, env=None):
+    """{container id: job id or None} for the containers ids that Docker
+    knows. A container is a job's if a `docker run` of the job (runs: {name:
+    (job id, arguments after the name)}) gave it its name, which is unique in
+    Docker. The image must come after the name there: in `docker run IMAGE
+    python x.py --name foo`, foo is not a container name, and a container
+    called foo is somebody else's. (Not by GPUQ_JOB_ID in the container's
+    environment: every private queue has a job 1.)"""
+    out = {}
+    for ln in docker("inspect", "--type=container", "--format",
+                     "[{{json .Id}},{{json .Name}},{{json .Config.Image}}]",
+                     *ids, env=env) if ids else []:
+        try:
+            cid, name, image = json.loads(ln)
+        except ValueError:
+            continue
+        run = runs.get(name.lstrip("/"))
+        out[cid] = run[0] if run and image in run[1] else None
+    return out
+
+
+def boxes(data):
+    """Which of the containers data["ids"] do the jobs data["jobs"] ([job id,
+    wrapper's pid, systemd unit or None]) run?"""
+    by_sid = {sid: jid for jid, sid, _ in data["jobs"]}
+    units = {unit: jid for jid, _, unit in data["jobs"] if unit}
+    runs = {}
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        run = docker_run(pid)
+        if run:
+            try:
+                jid = by_sid.get(os.getsid(int(pid)))
+                for part in osread.read_text(f"/proc/{pid}/cgroup").strip().split("/"):
+                    jid = units.get(part, jid)
+            except OSError:
+                continue
+            if jid is not None:
+                runs[run[0]] = (jid, run[1])
+    return owned(data["ids"], runs)
+
+
+def kill_boxes(spec):
+    """SIGUSR2 from the daemon: the job is being stopped, its grace is over and
+    a docker client of it still runs. Its containers would go on after the
+    client's SIGKILL: kill them now (the first process of a container ignores
+    a SIGTERM that it does not handle)."""
+    env = spec.get("env") if isinstance(spec.get("env"), dict) else None
+    runs = [docker_run(pid) for pid in job_left(own_cgroup(spec.get("unit")))]
+    try:
+        mine = owned(docker("ps", "-q", "--no-trunc", env=env),
+                     {r[0]: (True, r[1]) for r in runs if r}, env)
+        ids = [cid for cid, j in mine.items() if j]
+        if ids:
+            docker("kill", *ids, env=env)
+            note(spec, f"docker kill {' '.join(c[:12] for c in ids)}")
+    except (OSError, ValueError, subprocess.SubprocessError) as e:
+        note(spec, f"cannot kill the job's containers: {e}")
+
+
 # ---------------------------------------------------------------- run a job
 
 def set_limits(limits):
@@ -483,6 +572,7 @@ def execute(spec, cmd, offsets):
     for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT, signal.SIGUSR1,
               signal.SIGUSR2):
         signal.signal(s, lambda *a: None)
+    signal.signal(signal.SIGUSR2, lambda *a: kill_boxes(spec))
     signal.signal(signal.SIGPIPE, signal.SIG_IGN)  # the child gets the default back
     try:
         os.chdir(spec["cwd"])
@@ -607,6 +697,8 @@ def main():
         print(json.dumps([trigger_ok(t) for t in data]))
     elif what == "notify":
         notify(data)
+    elif what == "boxes":
+        print(json.dumps(boxes(data)))
 
 
 if __name__ == "__main__":

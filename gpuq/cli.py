@@ -3,9 +3,13 @@
 Run `gq -h` or `gq <command> -h` for help."""
 import argparse
 import datetime as dt
+import difflib
 import fcntl
+import fnmatch
 import json
 import os
+import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -42,10 +46,21 @@ def run_kw(a):
 
 
 def idlist(values):
-    return [int(x) for v in values or [] for x in str(v).split(",") if x]
+    """["14,15", "20-22"] -> [14, 15, 20, 21, 22]."""
+    return [i for v in values or [] for x in str(v).split(",") if x for i in (
+        span(x) if re.fullmatch(r"\d+-\d+", x) else [int(x)])]
 
 
-def cmd_run(a, db=None):
+def span(text):
+    """"20-22" -> 20, 21, 22 (at most 1000 numbers)."""
+    lo, hi = map(int, text.split("-"))
+    if not lo <= hi < lo + 1000:
+        raise UserError(f"bad range {text!r}: use FIRST-LAST, at most 1000 numbers")
+    return range(lo, hi + 1)
+
+
+def command(a):
+    """The argv of gq run."""
     cmd = a.cmd[1:] if a.cmd and a.cmd[0] == "--" else a.cmd
     if a.shell:
         if cmd:
@@ -56,11 +71,50 @@ def cmd_run(a, db=None):
     for kv in a.env or []:
         if "=" not in kv:
             raise UserError(f"--env {kv!r}: use NAME=VALUE")
+    return cmd
+
+
+def cmd_run(a):
+    cmd = command(a)
+    if a.array is not None:
+        return run_array(a)
     res = api.submit(cmd, log=a.log, infer=not a.shell, **run_kw(a))
     print(res["id"])
     if not a.quiet:
         print("\n  ".join([f"gq: job {res['id']} '{res['name']}' queued. Log: {res['log']}"]
                           + res["notes"]), file=sys.stderr)
+    api.ensure_agent()
+
+
+def run_array(a):
+    """gq run --array 0-3 CMD: one job per item, with {i} replaced by the item
+    and {n} by their number, in the command and in the options."""
+    items = [str(i) for x in a.array.split(",") if x for i in (
+        span(x) if re.fullmatch(r"\d+-\d+", x) else [x])]
+    if not items:
+        raise UserError("--array: give a range or a list, e.g. --array 0-3 or --array 1e-4,3e-4")
+    if not any("{i}" in x for x in [*command(a), *(a.env or [])]):
+        raise UserError("--array: put {i} where the item goes, e.g. gq run --array 0-3 python "
+                        "x.py --shard {i} --nshards {n}")
+    if a.log and "{i}" not in a.log:
+        raise UserError("--array: put {i} in --log too, else every job writes to one file")
+    if a.name and "{i}" not in a.name:
+        a.name += "-{i}"
+
+    def fill(v, i):
+        return [fill(x, i) for x in v] if isinstance(v, list) else \
+            v.replace("{i}", i).replace("{n}", str(len(items))) if isinstance(v, str) else v
+    jobs = []
+    for i in items:
+        b = argparse.Namespace(**{k: fill(v, i) for k, v in vars(a).items()})
+        jobs.append((command(b), dict(run_kw(b), log=b.log, infer=not b.shell)))
+    ids, notes = api.submit_array(jobs)
+    which = f"{ids[0]}-{ids[-1]}" if len(ids) > 1 else str(ids[0])
+    print(which)
+    if not a.quiet:
+        print("\n  ".join([f"gq: {len(ids)} jobs queued. All of them: gq wait {which}, "
+                           f"gq set {which} --prio 5, gq cancel {which}"] + notes),
+              file=sys.stderr)
     api.ensure_agent()
 
 
@@ -98,7 +152,7 @@ def cmd_ls(a):
     if not rows:
         print("no jobs. Start one with: gpuq python train.py   (or: gq run python train.py)")
         return
-    print(view.listing(rows, api.call("snapshot"), a.all))
+    print(view.listing(rows, api.call("snapshot", finished=0), a.all))
 
 
 def cmd_show(a):
@@ -136,35 +190,141 @@ def cmd_logs(a):
     print(api.log_tail(r, a.n))
 
 
-def each(op, ids, **kw):
-    for jid in idlist(ids):
-        print(jid, api.call(op, id=jid, **kw).get("state", "ok"))
+QUEUED, LIVE = ("PENDING", "HELD"), ("PENDING", "HELD", "ADMITTED", "STARTING", "RUNNING")
+
+
+def pick(words, states, named_in=None):
+    """The jobs that words name, without duplicates: an id (14, or 14,15), and,
+    among your own jobs in one of states, a range of ids (14-18) or a name
+    ('lr_*'; among those in named_in, if given). Return (ids, True if a name
+    chose any)."""
+    named_in = named_in or states
+    ids, rows, named = [], None, False
+    for w in words:
+        if re.fullmatch(r"\d+(,\d+)*,?", w):
+            ids += idlist([w])
+            continue
+        if rows is None:  # in queue order
+            rows = [r for r in api.call("jobs", all=not set(states) <= set(LIVE))
+                    if r["mine"] and r["state"] in states]
+        m = re.fullmatch(r"(\d+)-(\d+)", w)
+        got = [r["id"] for r in rows if (int(m[1]) <= r["id"] <= int(m[2]) if m else
+                                         r["state"] in named_in and
+                                         fnmatch.fnmatchcase(r["name"], w))]
+        if not got:
+            raise UserError(f"none of your {'/'.join(s.lower() for s in named_in)} jobs "
+                            + (f"is in {w}" if m else f"is named {w!r}") + " (see gq ls)")
+        ids, named = ids + got, named or not m
+    return list(dict.fromkeys(ids)), named
 
 
 def cmd_cancel(a):
-    each("cancel", a.ids, grace=a.grace)
+    ids, named = pick(a.ids, LIVE)
+    if named and not a.yes:  # a pattern may name more than you think
+        names = {r["id"]: r for r in api.call("jobs")}
+        text = "\n".join(f"  #{i} {clean(names[i]['name'])} ({names[i]['state'].lower()})"
+                         for i in ids if i in names)
+        print(f"This cancels {len(ids)} jobs:\n{text}", file=sys.stderr)
+        if not sys.stdin.isatty():
+            raise UserError("nothing was cancelled: add --yes to cancel these jobs")
+        if input("Cancel them? [y/N] ").strip().lower() not in ("y", "yes"):
+            return print("nothing was cancelled")
+    api.each(ids, lambda i: print(i, api.call("cancel", id=i, grace=a.grace)["state"]))
+
+
+LOST_S = 600  # gq wait: how long the scheduler may be away (a restart, an upgrade)
+
+
+def cmd_wait(a):
+    """Wait until the jobs ended. Exit code: 0 if all of them (--any: the first
+    ones) succeeded, 1 if not, 124 after --timeout (as timeout(1))."""
+    left = pick(a.ids, LIVE + store.TERMINAL, named_in=LIVE)[0]
+    api.ensure_agent()
+    t0, seen, ok, total = time.monotonic(), None, True, len(left)
+    end = t0 + store.parse_dur(a.timeout) if a.timeout else float("inf")
+    while True:
+        try:
+            rows = {r["id"]: r for r in api.call("jobs", ids=left)}
+            seen = time.monotonic()
+        except UserError:
+            if seen is None or time.monotonic() - seen > LOST_S:
+                raise
+            rows = None
+        for jid in left[:] if rows is not None else ():
+            r = rows.get(jid)
+            if r is None:
+                raise UserError(f"no job {jid}")
+            if r["state"] in store.TERMINAL:
+                print(view.ended(r), flush=True)
+                ok = ok and r["state"] == "DONE"
+                left.remove(jid)
+        if not left or a.any and len(left) < total:
+            return 0 if ok else 1
+        now = time.monotonic()
+        if now >= end:
+            print(f"gq: after {a.timeout} these jobs had not ended: {' '.join(map(str, left))}",
+                  file=sys.stderr)
+            return 124
+        try:
+            time.sleep(min(5, 0.5 + (now - t0) / 60, end - now))
+        except KeyboardInterrupt:  # the jobs go on
+            return 130
+
+
+def cmd_stats(a):
+    from . import stats
+    if not 0 < a.days <= 3650:
+        raise UserError("--days: a number of days, e.g. 7")
+    gpu_mb = max((c["total"] for c in api.call("snapshot", finished=0)["gpus"]), default=0)
+    s = stats.compute(api.call("jobs", all=True), time.time(), a.days, gpu_mb)
+    if a.json:
+        return emit_json(s)
+    print(stats.render(s))
 
 
 def cmd_hold(a):
-    each("hold", a.ids, on=True)
+    api.each(pick(a.ids, ("PENDING",))[0],
+             lambda i: print(i, api.call("hold", id=i, on=True)["state"]))
 
 
 def cmd_release(a):
-    each("hold", a.ids, on=False)
+    api.each(pick(a.ids, ("HELD",))[0],
+             lambda i: print(i, api.call("hold", id=i, on=False)["state"]))
 
 
 def cmd_retry(a):
-    for jid in idlist(a.ids):
-        print(api.call("retry", id=jid)["id"])
-    api.ensure_agent()
+    try:
+        api.each(pick(a.ids, store.TERMINAL)[0],
+                 lambda i: print(api.call("retry", id=i)["id"]))
+    finally:
+        api.ensure_agent()
+
+
+def edit(ids, change):
+    """change() some queued jobs, then print what changed for each, and its new start."""
+    old = api.call("snapshot", finished=0)
+    try:
+        change()
+    finally:
+        text = view.changed(ids, old, api.call("snapshot", finished=0))
+        if text:
+            print(text)
 
 
 def cmd_set(a):
-    api.call("set_job", id=a.id, prio=a.prio, gpu_ids=a.gpu_ids, mode=a.mode, est=a.est)
+    kw = {k: getattr(a, k) for k in ("prio", "gpu_ids", "mode", "est", "mem", "cores")
+          if getattr(a, k) is not None}
+    if not kw:
+        raise UserError("say what to change, e.g. gq set 14 --gpu 2 --prio 5 "
+                        "(also --mem, --cores, --mode, --est)")
+    ids, _ = pick(a.ids, QUEUED if set(kw) != {"est"} else LIVE)
+    edit(ids, lambda: api.each(ids, lambda i: api.call("set_job", id=i, **kw)))
 
 
 def cmd_move(a):
-    api.call("move", id=a.id, before=a.before, after=a.after)
+    ids, _ = pick(a.ids, QUEUED)
+    edit(ids, lambda: api.move_jobs(ids, before=a.before, after=a.after, first=a.first,
+                                    last=a.last))
 
 
 def cmd_gpus(a):
@@ -210,8 +370,11 @@ def cmd_caps(a):
         print(f"{k:<14} {v}")
 
 
+HOME = 30  # finished jobs that plain gq asks for (it shows the 5 newest)
+
+
 def cmd_status(a):
-    s = api.call("snapshot")
+    s = api.call("snapshot") if a.json else api.call("snapshot", finished=HOME, cancelled=False)
     if a.json:
         return emit_json({k: s[k] for k in ("now", "me", "config", "gpus", "cores", "jobs")})
     if not a.verbose:
@@ -422,13 +585,11 @@ def cmd_doctor(a):
     except ValueError as e:
         exe = None
         say("FAIL", str(e))
-    import importlib.util
-    if importlib.util.find_spec("pynvml"):
-        say("OK", "NVML found (nvidia-ml-py): GPU reads do not start nvidia-smi")
+    if gpu.nvml_works():
+        say("OK", "GPU reads use the driver's library (NVML)")
     elif exe:
         found = os.access(exe, os.X_OK)
-        say("OK" if found else "FAIL", f"GPU reads use {exe}",
-            "optional: pip install nvidia-ml-py for cheaper reads" if found
+        say("OK" if found else "FAIL", f"GPU reads use {exe}", "" if found
             else "install the NVIDIA driver tools, or set GPUQ_NVSMI to its absolute path")
     try:
         gpus = gpu.read_gpus()
@@ -487,9 +648,8 @@ def prefix_parser():
     p = argparse.ArgumentParser(
         prog="gpuq", description="Queue a command and behave like it: same output, same "
         "exit code, signals reach the job. Example: gpuq nohup python train.py > log 2>&1 &. "
-        "Every word after the gpuq options is your command, also one named like a gq "
-        "command (gpuq ls -l runs ls); `gpuq -- CMD` ends the gpuq options explicitly. "
-        "Manage jobs with gq.")
+        "Manage jobs with gq: a gq command after gpuq (gpuq top) is refused, never "
+        "queued. To queue a program with such a name, write -- first: gpuq -- ls -l")
     add_run_options(p, prefix=True)
     return p
 
@@ -503,6 +663,8 @@ def parser():
                            if name == "run" else "same as run")
         add_run_options(s)
         s.add_argument("--log", help="log file (default ~/.gpuq/<id>/logs/ID-NAME.log)")
+        s.add_argument("--array", metavar="ITEMS", help="one job per item (0-3, or 1e-4,3e-4): "
+                       "{i} in the command is the item, {n} their number; prints the range of ids")
     s = sub.add_parser("plan", help="queue all jobs of a plan file (.toml, .yaml, .txt)")
     s.add_argument("file")
     s.add_argument("--chain", action="store_true", help="each job runs after the one before")
@@ -517,23 +679,39 @@ def parser():
     s = sub.add_parser("logs", help="the log of one job")
     s.add_argument("id", type=int)
     s.add_argument("-n", type=int, default=0, help="last N lines")
+    s = sub.add_parser("stats", help="your GPU hours, waits, and the memory your jobs really used")
+    s.add_argument("--days", type=float, default=30, help="jobs that ended in the last N days (30)")
+    s.add_argument("--json", action="store_true", help="JSON, for scripts and agents")
+    which = "ids (14 15), a range of yours (14-18) or a name of yours ('lr_*')"
+    s = sub.add_parser("wait", help="wait until jobs ended; exit 0 if all of them succeeded",
+                       description="Wait until the jobs ended, and print one line for each. "
+                       "Exit code: 0 if all succeeded, 1 if not, 124 after --timeout.")
+    s.add_argument("ids", nargs="+", metavar="ID", help=which + "; a name: those not ended yet")
+    s.add_argument("--any", action="store_true", help="return when the first one ends")
+    s.add_argument("--timeout", metavar="TIME", help="give up after this time, e.g. 2h")
     s = sub.add_parser("cancel", help="cancel your jobs (kills only their process group)")
-    s.add_argument("ids", nargs="+")
+    s.add_argument("ids", nargs="+", metavar="ID", help=which)
+    s.add_argument("-y", "--yes", action="store_true", help="do not ask, also with a name")
     s.add_argument("--grace", type=float, default=10.0, help="seconds before SIGKILL")
     for name, h in (("hold", "keep queued jobs from starting"), ("release", "undo hold"),
                     ("retry", "queue a copy of finished jobs")):
-        sub.add_parser(name, help=h).add_argument("ids", nargs="+")
-    s = sub.add_parser("set", help="change a queued job")
-    s.add_argument("id", type=int)
-    s.add_argument("--prio", type=int)
-    s.add_argument("--gpu-ids", help="pin to GPUs, or 'any'")
+        sub.add_parser(name, help=h).add_argument("ids", nargs="+", metavar="ID", help=which)
+    s = sub.add_parser("set", help="change queued jobs: GPU, priority, memory, ...")
+    s.add_argument("ids", nargs="+", metavar="ID", help=which)
+    s.add_argument("--gpu", "--gpu-ids", dest="gpu_ids", metavar="LIST",
+                   help="run only on these GPUs, e.g. 2 or 2,3; any: no limit")
+    s.add_argument("--prio", type=int, help="higher runs first (default 0)")
+    s.add_argument("--mem", help="peak GPU memory per GPU, e.g. 20G")
+    s.add_argument("--cores", type=int, help="CPU cores (0: not pinned)")
     s.add_argument("--mode", choices=("shareable", "reserved"))
     s.add_argument("--est", help="expected duration (also for running jobs)")
-    s = sub.add_parser("move", help="reorder a queued job within its priority")
-    s.add_argument("id", type=int)
+    s = sub.add_parser("move", help="move queued jobs to another place in the queue")
+    s.add_argument("ids", nargs="+", metavar="ID", help=which)
     g = s.add_mutually_exclusive_group(required=True)
-    g.add_argument("--before", type=int)
-    g.add_argument("--after", type=int)
+    g.add_argument("--first", action="store_true", help="ahead of your other queued jobs")
+    g.add_argument("--last", action="store_true", help="behind your other queued jobs")
+    g.add_argument("--before", type=int, metavar="ID", help="just before this job (and with its priority)")
+    g.add_argument("--after", type=int, metavar="ID", help="just after this job (and with its priority)")
     sub.add_parser("gpus", help="show or set the shared GPU set (e.g. 1,2,3 or all)"
                    ).add_argument("list", nargs="?")
     sub.add_parser("headroom", help="GPU memory kept free: 2G or 1=4G,2=1G"
@@ -620,20 +798,24 @@ GUIDE = (
     ("Start a job", (
         ("gpuq CMD ...", "put gpuq in front of your command: it waits for a GPU, then behaves like CMD"),
         ("gq run CMD ...", "queue CMD and return at once (prints the job id)"),
+        ("gq run --array 0-3 CMD ... {i}", "4 jobs at once, {i} = 0, 1, 2, 3 (prints 14-17)"),
         ("gq plan FILE", "queue many jobs from a file (.toml, .yaml, .txt)"))),
     ("Look", (
         ("gq", "GPUs and jobs at a glance (also: gq status)"),
         ("gq ls", "the job list (-a: all, -m: only mine)"),
         ("gq show ID", "one job: command, GPU, times, log files"),
         ("gq logs ID", "the log of a job (-n 50: the last 50 lines)"),
+        ("gq wait ID ...", "wait until jobs ended; exit 0 if all succeeded (--any, --timeout 2h)"),
+        ("gq stats", "GPU hours, waits, and the --mem your jobs really need"),
         ("gq gantt", "timeline: past, running and planned jobs (--watch: live)"),
         ("gq top", "live view with keys (gq ui: the same in the browser)"))),
     ("Change a job", (
         ("gq cancel ID ...", "stop your jobs"),
         ("gq hold ID ...", "keep queued jobs from starting (undo: gq release ID)"),
         ("gq retry ID ...", "queue a copy of finished jobs"),
-        ("gq set ID --prio N", "change a queued job (also --gpu-ids, --mode, --est)"),
-        ("gq move ID --before ID", "reorder the queue (or --after ID)"))),
+        ("gq set ID --gpu 2 --prio 5", "change queued jobs (also --mem, --cores, --mode, --est)"),
+        ("gq move ID --first", "reorder the queue (or --last, --before ID, --after ID)"),
+        ("ID can be", "14 15 · a range of your jobs, 14-18 · a name of your jobs, 'lr_*'"))),
     ("Set up and learn", (
         ("gq init", "first-time setup, 1 minute"),
         ("gq examples", "copy-paste recipes: chains, sweeps, timing runs"),
@@ -696,7 +878,7 @@ def cmd_help(a):
 def home():
     """Plain `gq`: the queue at a glance; the guide when no queue answers."""
     try:
-        snap = api.call("snapshot")
+        snap = api.call("snapshot", finished=HOME, cancelled=False)
     except (UserError, store.StateError, OSError) as e:
         print(guide_text() + f"\n\ngq: {e}")
         return 1
@@ -704,22 +886,37 @@ def home():
     return 0
 
 
+def gq_commands():
+    return parser()._subparsers._group_actions[0].choices
+
+
+def refuse_gq_command(argv, cmd):
+    """`gpuq top` is a slip for `gq top` and never a job: refuse it, whether or
+    not a program has that name (R8-D2). `gpuq -- top` queues the program."""
+    if cmd[0] not in gq_commands() or argv[-len(cmd) - 1:-len(cmd)] == ["--"]:
+        return
+    line = shlex.join(cmd)
+    raise UserError(f"{cmd[0]!r} is a gq command, so nothing was queued. "
+                    f"Did you mean:  gq {line}"
+                    + (f"\n      To queue the program {cmd[0]}:  gpuq -- {line}"
+                       if shutil.which(cmd[0]) else ""))
+
+
 def is_prefix(argv, prog="gq"):
-    """Run as `gpuq`, every command line is a job (R8-D2): `gpuq ls -l` runs
-    ls, exactly as the shell would; gq has the management commands. Run as
-    `gq`, a first word that is no gq command is a job too (gq python x.py)."""
+    """True if the command line is a job: always as `gpuq` (main refuses the gq
+    commands there); as `gq`, when the first word is no gq command (gq python x.py)."""
     if prog == "gpuq":
         return True  # also gpuq --help: the prefix's own help
     if not argv or argv[0] in ("-h", "--help"):
         return False
-    choices = parser()._subparsers._group_actions[0].choices
-    if argv[0] in choices:
+    if argv[0] in gq_commands():
         return False
     if not argv[0].startswith("-") and "/" not in argv[0] and not shutil.which(argv[0]):
         # A typo or a missing gq command must not become a queued job (gq list, gq help
         # were queued and failed with exit 127).
+        near = difflib.get_close_matches(argv[0], gq_commands(), 1)
         raise UserError(f"{argv[0]!r} is no gq command and no program on your PATH. "
-                        "All commands: gq help")
+                        + (f"Did you mean:  gq {near[0]}" if near else "All commands: gq help"))
     return True
 
 
@@ -740,6 +937,7 @@ def main(argv=None, name=None):
             cmd = a.cmd[1:] if a.cmd and a.cmd[0] == "--" else a.cmd
             if not cmd:
                 raise UserError("no command. Example: gpuq nohup python train.py > log 2>&1 &")
+            refuse_gq_command(argv, cmd)
             return proxy.run(cmd, run_kw(a), quiet=a.quiet or None)
         a = parser().parse_args(argv)
         if a.command == "submit":

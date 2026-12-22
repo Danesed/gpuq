@@ -26,7 +26,7 @@ esperimenti, non alla coda.
 - Mette più job sulla stessa GPU in base alla memoria, e impara quanta memoria serve a ogni comando.
 - Concatena gli esperimenti: train → eval → summary, oppure "parti quando compare questo file".
 - Viste live: `gq top` nel terminale e `gq ui` nel browser.
-- Leggero: circa 22 MB di memoria e quasi zero CPU.
+- Leggero: da 23 a 30 MB di memoria e quasi zero CPU.
 
 La versione completa (in inglese) è nel [README](../README.md); la sicurezza è in [SECURITY.md](SECURITY.md).
 
@@ -65,11 +65,11 @@ Lo scheduler parte da solo: non devi mai avviare o fermare un demone a mano.
 
 ## Il prefisso gpuq
 
-`gpuq CMD …` mette in coda `CMD` e poi fa le sue veci finché finisce. Ogni parola dopo le
-opzioni di gpuq è il tuo comando, anche se si chiama come un comando di gq: `gpuq ls -l` lancia
-`ls -l`; `gpuq -- CMD` chiude le opzioni in modo esplicito. I comandi di gestione stanno sotto
-`gq` (`gq ls`, `gq top`, …); `gq CMD …` con una parola che non è un comando di gq mette in coda
-`CMD`:
+`gpuq CMD …` mette in coda `CMD` e poi fa le sue veci finché finisce. I comandi di gestione
+stanno sotto `gq` (`gq ls`, `gq top`, …). Un comando di gq scritto dopo `gpuq` non finisce mai in
+coda: `gpuq top` risponde "did you mean: gq top". Per accodare un programma che si chiama così,
+metti `--` prima: `gpuq -- ls -l`. `gq CMD …` con una parola che non è un comando di gq mette in
+coda `CMD`. Un programma che non esiste è rifiutato subito, prima della coda:
 
 - **Output.** stdout e stderr del job vengono copiati, byte per byte, su stdout e stderr di
   `gpuq`: `> log 2>&1`, `| tee`, `| grep` funzionano come prima. Le righe di gpuq
@@ -125,7 +125,21 @@ file di testo con un comando per riga;
 niente: se ti porterebbe oltre il limite di 100 job in attesa, non entra niente e `gq plan` lo
 dice.
 
-**Uno sweep:** `for lr in 1e-3 3e-4 1e-4; do gq run -q python train.py --lr $lr; done`
+**Uno sweep, o gli shard di una valutazione:** `{i}` è l'elemento, `{n}` quanti sono. I job
+entrano in coda tutti o nessuno, e viene stampato l'intervallo dei loro id:
+
+```sh
+gq run --array 1e-3,3e-4,1e-4 --name lr_{i} python train.py --lr {i}
+J=$(gq run -q --array 0-3 python eval.py --shard {i} --nshards {n})   # per esempio 14-17
+gq run --after $J python merge.py                                     # quando sono riusciti tutti e quattro
+```
+
+**Aspettare in uno script:** `gq wait 14-17 && ./publish.sh`. Stampa una riga per ogni job che
+finisce; esce con 0 se sono riusciti tutti, 1 altrimenti, 124 dopo `--timeout 2h`. `--any` esce al
+primo che finisce. Continua anche se lo scheduler viene riavviato o aggiornato.
+
+**Quanto hanno usato davvero i miei job?** `gq stats`: ore di GPU, attese, fallimenti e, per ogni
+tipo di job, memoria e durata chieste e reali, con il `--mem` da dare la prossima volta.
 
 **Una misura di tempi**, da sola sulla GPU: `gq run --mode reserved --require-idle python bench.py`
 
@@ -135,11 +149,18 @@ o quando nel log compare una riga: `gq run --when-log logs/status.log:^ALL_DONE$
 **Cambi idea dopo** (solo job in coda; i job che girano non vengono mai spostati):
 
 ```sh
-gq set 14 --prio 5          # parte prima
-gq set 14 --gpu-ids 2,3     # solo su GPU 2 o 3
-gq move 14 --before 11      # riordina dentro la stessa priorità
+gq set 14 --gpu 2 --prio 5      # sulla GPU 2, e prima (anche --mem, --cores, --mode, --est)
+gq set 14 --gpu any             # di nuovo su qualsiasi GPU
+gq move 14 --first              # davanti agli altri tuoi job (o --last, --before 11, --after 11)
 gq hold 14 / gq release 14 / gq cancel 14 / gq retry 14
 ```
+
+Ognuno accetta più job: id (`14 15`), un intervallo (`14-18`) o un nome (`'lr_*'`). Un
+intervallo o un nome indica solo job tuoi; `gq cancel` con un nome li elenca e chiede conferma
+(`--yes` negli script). `gq set` e `gq move` stampano che cosa è cambiato e il nuovo inizio
+previsto. Un job spostato accanto a un altro ne prende la priorità, perché la priorità viene
+prima della posizione. Le stesse modifiche si fanno in `gq top` (Invio su un job) e in `gq ui`
+(nella riga del job).
 
 **Avvisami a fine job:** `gq notify --cmd 'notify-send "gpuq $GPUQ_JOB_ID $GPUQ_JOB_STATE"'`
 oppure `gq notify --url https://...` (POST JSON). In modalità sistema il comando gira come te,
@@ -148,7 +169,14 @@ massimo 90 s, uno alla volta): quello che avvia in background viene fermato quan
 
 ## Le viste
 
-- **`gq top`**: vista live nel terminale. Frecce per scegliere un job; `h` hold/release,
+- **`gq`** e **`gq ls`**: le GPU e i job. Tre o più job in coda vicini che differiscono solo nel
+  nome (uno sweep) stanno su una riga: `14-17  ◌ 4 queued  ev_s*of4`; `gq ls -a` li mostra uno per
+  uno. In `gq top` e `gq ui` un tasto o un controllo su quella riga vale per tutti; `x`, o un clic
+  su "4 jobs", la apre.
+- **`gq top`**: vista live nel terminale. Frecce per scegliere un job; l'ultima riga dice i tasti
+  che valgono per quel job. **Invio** apre la scheda di un job in coda: GPU, priorità, memoria,
+  modo e posizione, con le frecce o scrivendo il valore; Invio salva, Esc chiude. **Spazio**
+  seleziona più job: la scheda e i tasti valgono per tutti. `h` hold/release,
   `c` cancel (chiede conferma), `r` retry, `+`/`-` priorità, `[` `]` sposta, `p` fissa le GPU,
   `m` modo, `g` insieme di GPU condiviso, `l` log, `/` cerca, `u` solo i miei, `q` esci.
 - **`gq ui`**: la dashboard web. Gira solo finché il comando gira, come te. Ascolta su un
@@ -291,6 +319,20 @@ riservata tutta la memoria libera, misurandone il picco reale ogni pochi secondi
 successivo dello stesso script (stesso utente) chiede quel picco + 10 % + 512 MB, e quindi si
 impacchetta bene. La stessa storia dà anche i core e la durata.
 
+### Docker
+
+Un job può far girare il programma in un container. Dai un nome al container:
+
+```sh
+gpuq --shell 'docker run --rm --name train --gpus device=$CUDA_VISIBLE_DEVICES IMAGE python train.py'
+```
+
+Con il nome gpuq sa di chi è il container: memoria, picco e tempo CPU vanno al job, e
+`gq cancel` ferma anche il container (`docker kill`, se gira ancora dopo il tempo di grazia).
+Senza, la memoria del container conta come esterna, in più rispetto a quella riservata al job, e
+dopo un cancel il container può continuare. È un helper che gira come te a chiedere a Docker, mai
+il demone. Un container lanciato con `docker run -d` resta fuori: il job finisce con il comando.
+
 ### Core CPU
 
 gpuq divide i core così che i job non se li contendano:
@@ -358,7 +400,7 @@ solo i primi 200 job in coda (il costo cresce col quadrato della coda); gli altr
 ### Leggero per costruzione
 
 - Lo scheduler non importa torch e non crea contesti CUDA. Legge le GPU con NVML
-  (`nvidia-ml-py`) se c'è, altrimenti con `nvidia-smi`.
+  (`libnvidia-ml`, la libreria del driver), altrimenti con `nvidia-smi`.
 - Dorme finché succede qualcosa: un nuovo job o una modifica lo svegliano subito, e così l'uscita
   di un job (pidfd). Altrimenti guarda ogni 3 s se ci sono job in attesa, ogni 10 s se ci sono job
   in corso, ogni 30 s quando è fermo; da fermo non interroga nemmeno il driver.
@@ -372,12 +414,15 @@ solo i primi 200 job in coda (il costo cresce col quadrato della coda); gli altr
   eventi di un utente non cancellano mai quelli di un altro, e i cambi di impostazione degli
   operatori restano.
 
-Misure (script `scripts/footprint.py`, GPU finte, 60 s per fase):
+Misure del 22 dicembre 2026 (script `scripts/footprint.py`, GPU finte, 60 s per fase; la modalità
+sistema senza root e con un systemd finto, il cui costo vero non è compreso). "+ figli" aggiunge i
+processi figli (`nvidia-smi`, helper):
 
-| Fase | CPU dello scheduler | + processi figli (`nvidia-smi`) | Memoria |
-|---|---|---|---|
-| Fermo | sotto 0,01 % | sotto 0,01 % | 21,8 MB |
-| 8 job in corso + 50 in coda | 0,37 % | 2,1 % | 23,0 MB |
+| Fase | Privata: CPU | + figli | Memoria | Sistema: CPU | + figli | Memoria |
+|---|---|---|---|---|---|---|
+| Fermo | sotto 0,01 % | sotto 0,01 % | 23,1 MB | 0,02 % | 0,05 % | 23,3 MB |
+| 8 job in corso + 50 in coda | 0,40 % | 2,28 % | 24,2 MB | 0,37 % | 2,08 % | 27,1 MB |
+| Fermo di nuovo, dopo averli cancellati | 0,02 % | 0,02 % | 24,3 MB | sotto 0,01 % | sotto 0,01 % | 29,9 MB |
 
 ## Installazione (modalità sistema)
 

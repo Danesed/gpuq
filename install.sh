@@ -3,7 +3,8 @@
 # Run it yourself, as root:   sudo ./install.sh            (or --dry-run first)
 # What it does, and nothing more:
 #   1. creates the group "gpuq" (operators: may change the shared GPU set and core pool)
-#   2. copies the code to /opt/gpuq (owned by root, not writable by users)
+#   2. copies the code to /opt/gpuq (owned by root, not writable by users) and
+#      compiles it there
 #   3. installs the commands /usr/local/bin/gq and /usr/local/bin/gpuq
 #   4. writes /etc/gpuq/system: clients then never fall back to a private
 #      queue when the daemon is down (they report the problem instead)
@@ -137,6 +138,10 @@ done
 for f in index.html app.js app.css; do
   run install -m 0644 -o root -g root "$SRC/gpuq/web/$f" "$PREFIX/gpuq/web/"
 done
+# Bytecode that every user can read. Else the daemon writes it (UMask=0077) for
+# itself alone, and each gq command compiles all of gpuq again (160 ms, not 70).
+umask 022
+run /usr/bin/python3 -I -m compileall -q "$PREFIX/gpuq"
 run install -m 0755 -o root -g root "$SRC/bin/gq" "$PREFIX/bin/gq"
 run install -m 0755 -o root -g root "$SRC/bin/gpuq" "$PREFIX/bin/gpuq"  # its name makes it a prefix
 run install -m 0644 -o root -g root "$SRC/LICENSE" "$PREFIX/LICENSE"

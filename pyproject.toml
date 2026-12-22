@@ -12,7 +12,6 @@ requires-python = ">=3.9"
 dependencies = []
 
 [project.optional-dependencies]
-nvml = ["nvidia-ml-py"]     # cheaper GPU reads than nvidia-smi
 plot = ["matplotlib"]       # gq gantt --png / --pdf
 yaml = ["pyyaml"]           # YAML plan files (TOML: Python 3.11+, or tomli)
 toml = ["tomli; python_version < \"3.11\""]

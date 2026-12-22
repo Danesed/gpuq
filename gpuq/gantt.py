@@ -14,8 +14,9 @@ from .store import ints
 WAIT_LANE = "WAIT"
 
 
-def forecast(db, gpus, now=None, topo=None):
+def forecast(db, gpus, now=None, topo=None, finished=1000):
     """Return (bars, foreign). A bar is a dict; times are epoch seconds.
+    finished: bars of finished jobs at most (the newest of the last 7 days).
     Only the first GPUQ_FORECAST_MAX (200) queued jobs are simulated: each
     simulated end scans the queue again, so the work grows with the square
     of the queue. The jobs after them are shown without a forecast."""
@@ -37,8 +38,8 @@ def forecast(db, gpus, now=None, topo=None):
         return b
 
     for r in db.execute("SELECT * FROM jobs WHERE end_ts > ? AND state IN ('DONE','FAILED',"
-                        "'CANCELLED') AND start_ts IS NOT NULL ORDER BY end_ts DESC LIMIT 1000",
-                        (now - 7 * 86400,)):
+                        "'CANCELLED') AND start_ts IS NOT NULL ORDER BY end_ts DESC LIMIT ?",
+                        (now - 7 * 86400, finished)):
         j = dict(r)
         bar(j, j["state"].lower(), j["start_ts"], j["end_ts"] or now, ints(j["gpus"]),
             j["cpus"], False, False)

@@ -50,7 +50,7 @@ The daemon `gpuq.service` runs as root. Root is used for exactly two things:
    `GPUQ_SYSTEMCTL` must be absolute, and come only from the unit) and `nvidia-smi`. Their
    environment is fixed: `PATH=/usr/sbin:/usr/bin:/sbin:/bin`, `LANG=C.UTF-8`, nothing else
    (no `LD_*`, no `PYTHON*`). **Nothing of a user runs in gpuq.service (R6-1).** A job's
-   wrapper (`wrap.py run`) and each helper (`wrap.py read-exit|check|notify`) run in a
+   wrapper (`wrap.py run`) and each helper (`wrap.py read-exit|check|notify|boxes`) run in a
    transient service of their own in the owner's slice (below); their input is a root-only
    file in `/var/lib/gpuq` that the service manager opens as stdin. The wrapper's and the
    helper's first step, `drop()`, sets the user's
@@ -64,7 +64,7 @@ The daemon `gpuq.service` runs as root. Root is used for exactly two things:
    the wrapper runs as the owner (N12, R4-12).
 
 Root never opens a path in a user's home. Everything a user can write (exit file, trigger
-files, log, notification settings) is read by a helper (`read-exit`, `check`, `notify`) that
+files, log, notification settings) is read by a helper (`read-exit`, `check`, `notify`, `boxes`) that
 runs **as the user**. It answers into a root-only file (system mode; a memfd of the daemon in
 private mode), and the daemon reads the answer in a later tick and validates it again.
 
@@ -460,6 +460,14 @@ characters such as bidi overrides (N11).
   pinned to one core at nice 19, where one busy process could starve it, and the pinned set
   was then read back as the core pool, which left the pool empty. The CPU set is captured once
   at import; if the core pool is empty the daemon refuses to start with a clear error.
+- **Containers.** A GPU process whose cgroup is one of Docker's (`/system.slice/docker-ID.scope`
+  or `/docker/ID`: only root creates cgroups there) is in no job's unit. The daemon does not
+  talk to Docker: it asks each user with running jobs through a `boxes` helper (as that user, at
+  most one at a time; a container that nobody claims is asked again after 30 s, 60 s, ... 1 h).
+  The answer is used only for running jobs of that user, and never for a container that another
+  job has. A user could claim somebody else's container first: that container's memory then
+  counts for the wrong job, nothing else (the daemon never stops a container). `docker kill` is
+  run by the job's own wrapper, as the owner, on SIGUSR2 from the daemon after the grace time.
 - **Notifications (R4-12).** At most one `notify` helper per user at a time, with up to 10
   notifications per run; the rest wait in a bounded queue (100 per user).
 
@@ -794,7 +802,7 @@ gpuq. Older tests were adapted where round 8 changed the behaviour:
 | R8-4 `gq ui` lock-out with slow connections | a whole-request deadline (`DeadlineReader`), and connections counted per peer uid, with the owner's own share | `test_r8_4_*` |
 | R8-5 torchrun `PET_*` variables | read as torchrun does (argv first); no `--master_port` over the user's `PET_MASTER_PORT` | `test_r8_5_*` |
 | R8-D1 `env` order | GNU env order, kept as an ordered list of operations and replayed in order | `test_r8_d1_*` |
-| R8-D2 `gpuq ls` opened gq's job list | run as `gpuq`, every command line is a job; management is under `gq` | `test_r8_d2_*` |
+| R8-D2 `gpuq ls` opened gq's job list | run as `gpuq`, a gq command is refused with both spellings (`gq ls`, or `gpuq -- ls` for the program); every other command line is a job; management is under `gq` | `test_r8_d2_*` |
 | R8-D3 the R7-5 web test was stale | it now sets the request deadline too; the full suite is green | `test_r7_5_*` |
 
 ### Round 9

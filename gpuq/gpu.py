@@ -1,6 +1,8 @@
-"""Read GPUs from nvidia-smi and processes from /proc. No GPU is touched."""
+"""Read GPUs (NVML, else nvidia-smi) and processes (/proc). No GPU is touched."""
+import ctypes
 import os
 import sys
+import threading
 
 from . import osread
 
@@ -36,45 +38,107 @@ def _num(text):
 def read_gpus():
     """Return {index: {index, uuid, total, free, util, apps: [(pid, MiB)]}} (MiB).
 
-    Uses NVML (the optional nvidia-ml-py package) when it is installed, else
-    nvidia-smi. Neither creates a CUDA context. GPUQ_NVSMI forces nvidia-smi.
+    Reads the driver's own library, libnvidia-ml (NVML), through ctypes: about
+    7 ms of CPU per read, where the two nvidia-smi calls take about 300 ms.
+    nvidia-smi is the fallback (no library, an old driver without the calls
+    below, or an NVML error such as a driver that was just replaced). Neither
+    creates a CUDA context. GPUQ_NVSMI forces nvidia-smi.
     """
     if not os.environ.get("GPUQ_NVSMI"):
         try:
-            import pynvml
-        except ImportError:
-            pynvml = None
-        if pynvml is not None:
-            return _read_nvml(pynvml)
+            return _read_nvml(_nvml())
+        except (OSError, AttributeError) as e:  # AttributeError: a call this driver lacks
+            _forget_nvml()
+            warn(f"NVML not used, reading with nvidia-smi: {e}")
     return _read_smi()
 
 
-_NVML_READY = False
+class _Memory(ctypes.Structure):  # nvmlMemory_t
+    _fields_ = [("total", ctypes.c_ulonglong), ("free", ctypes.c_ulonglong),
+                ("used", ctypes.c_ulonglong)]
+
+
+class _Utilization(ctypes.Structure):  # nvmlUtilization_t
+    _fields_ = [("gpu", ctypes.c_uint), ("memory", ctypes.c_uint)]
+
+
+class _Process(ctypes.Structure):  # nvmlProcessInfo_t, as the _v3 call fills it
+    _fields_ = [("pid", ctypes.c_uint), ("used", ctypes.c_ulonglong),
+                ("gpu_instance", ctypes.c_uint), ("compute_instance", ctypes.c_uint)]
+
+
+NO_VALUE = 2 ** 64 - 1  # NVML_VALUE_NOT_AVAILABLE
+_NVML, _NVML_LOCK = None, threading.Lock()
+
+
+def _call(fn, *args):
+    rc = fn(*args)
+    if rc:  # NVML_SUCCESS is 0
+        raise OSError(f"{getattr(fn, '__name__', 'NVML')}: error {rc}")
+
+
+def _nvml():
+    """The loaded library, initialised once per process (it is thread-safe).
+    Raise OSError if there is none or it cannot start."""
+    global _NVML
+    with _NVML_LOCK:
+        if _NVML is None:
+            lib = ctypes.CDLL("libnvidia-ml.so.1")
+            _call(lib.nvmlInit_v2)
+            _NVML = lib
+        return _NVML
+
+
+def nvml_works():
+    """True if read_gpus() uses NVML here (gq doctor)."""
+    try:
+        return not os.environ.get("GPUQ_NVSMI") and bool(_nvml())
+    except (OSError, AttributeError):
+        return False
+
+
+def _forget_nvml():
+    global _NVML
+    with _NVML_LOCK:
+        _NVML = None  # the next read starts it again
 
 
 def _read_nvml(nv):
-    global _NVML_READY
-    if not _NVML_READY:
-        nv.nvmlInit()
-        _NVML_READY = True
     mib = 1024 * 1024
-    gpus = {}
-    for i in range(nv.nvmlDeviceGetCount()):
+    n, gpus = ctypes.c_uint(), {}
+    _call(nv.nvmlDeviceGetCount_v2, ctypes.byref(n))
+    for i in range(n.value):
         try:  # one GPU that cannot be read is skipped, never the whole read
-            h = nv.nvmlDeviceGetHandleByIndex(i)
-            mem = nv.nvmlDeviceGetMemoryInfo(h)
-            try:
-                util = nv.nvmlDeviceGetUtilizationRates(h).gpu
-            except nv.NVMLError:
-                util = 0
-            uuid = nv.nvmlDeviceGetUUID(h)
-            apps = [(p.pid, (p.usedGpuMemory or 0) // mib)
-                    for p in nv.nvmlDeviceGetComputeRunningProcesses(h)]
-            gpus[i] = dict(index=i, uuid=uuid if isinstance(uuid, str) else osread.text(uuid),
-                           total=mem.total // mib, free=mem.free // mib, util=util, apps=apps)
-        except Exception as e:  # noqa: BLE001
-            warn(f"NVML GPU {i} skipped: {e!r}")
+            h, mem, util = ctypes.c_void_p(), _Memory(), _Utilization()
+            _call(nv.nvmlDeviceGetHandleByIndex_v2, i, ctypes.byref(h))
+            _call(nv.nvmlDeviceGetMemoryInfo, h, ctypes.byref(mem))
+            uuid = ctypes.create_string_buffer(96)
+            _call(nv.nvmlDeviceGetUUID, h, uuid, 96)
+            if nv.nvmlDeviceGetUtilizationRates(h, ctypes.byref(util)):
+                util.gpu = 0  # not supported (MIG): no load to show
+            gpus[i] = dict(index=i, uuid=osread.text(uuid.value), total=mem.total // mib,
+                           free=mem.free // mib, util=util.gpu, apps=_nvml_apps(nv, h))
+        except OSError as e:
+            warn(f"NVML GPU {i} skipped: {e}")
+    if n.value and not gpus:
+        raise OSError("no GPU could be read")
     return gpus
+
+
+INSUFFICIENT_SIZE = 7  # NVML_ERROR_INSUFFICIENT_SIZE
+
+
+def _nvml_apps(nv, h):
+    size = 256
+    while True:
+        n, buf = ctypes.c_uint(size), (_Process * size)()
+        rc = nv.nvmlDeviceGetComputeRunningProcesses_v3(h, ctypes.byref(n), buf)
+        if rc == INSUFFICIENT_SIZE and size < 1 << 16:
+            size *= 4
+            continue
+        if rc:
+            raise OSError(f"nvmlDeviceGetComputeRunningProcesses_v3: error {rc}")
+        return [(p.pid, 0 if p.used == NO_VALUE else p.used >> 20) for p in buf[:n.value]]
 
 
 def _read_smi():
@@ -268,13 +332,45 @@ def unit_job(pid):
     return None
 
 
+BOX_RE = None
+
+
+def box(pid):
+    """The id of the Docker container that holds pid, or None. Only the two
+    places where the Docker daemon (root) puts a container count, with its
+    systemd or its cgroupfs driver: a user cannot create a cgroup there."""
+    global BOX_RE
+    import re
+    if BOX_RE is None:
+        BOX_RE = re.compile(r"0::/(?:system\.slice/docker-([0-9a-f]{64})\.scope|"
+                            r"docker/([0-9a-f]{64}))(?:/.*)?")
+    try:
+        lines = osread.lines(f"/proc/{int(pid)}/cgroup")
+    except OSError:
+        return None
+    for ln in lines:
+        m = BOX_RE.fullmatch(ln)
+        if m:
+            return m[1] or m[2]
+    return None
+
+
 CGROUP_ROOT = "/sys/fs/cgroup"
 
 
 def unit_cpu(uid, unit):
     """CPU seconds used so far by every process of a job's systemd unit (its
     cgroup's cpu.stat, usage_usec), or None if it cannot be read (D6-2)."""
-    path = f"{CGROUP_ROOT}/user.slice/user-{int(uid)}.slice/{unit}/cpu.stat"
+    return cgroup_cpu(f"user.slice/user-{int(uid)}.slice/{unit}")
+
+
+def box_cpu(cid):
+    """The same for a Docker container (0 if it is gone)."""
+    return cgroup_cpu(f"system.slice/docker-{cid}.scope") or cgroup_cpu(f"docker/{cid}") or 0
+
+
+def cgroup_cpu(cgroup):
+    path = f"{CGROUP_ROOT}/{cgroup}/cpu.stat"
     try:
         for ln in osread.lines(path):
             k, _, v = ln.partition(" ")
@@ -283,6 +379,15 @@ def unit_cpu(uid, unit):
     except (OSError, ValueError):
         pass
     return None
+
+
+def unit_pids(uid, unit):
+    """The processes of a job's systemd unit ([] if they cannot be read)."""
+    try:
+        return [int(x) for x in osread.read_bytes(
+            f"{CGROUP_ROOT}/user.slice/user-{int(uid)}.slice/{unit}/cgroup.procs").split()]
+    except (OSError, ValueError):
+        return []
 
 
 def group_alive(pgid):
