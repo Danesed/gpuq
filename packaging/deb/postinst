@@ -4,6 +4,7 @@ case "$1" in configure|abort-upgrade|abort-deconfigure|abort-remove) ;; *) exit 
 umask 022
 getent group gpuq >/dev/null || groupadd --system gpuq
 # The unit that install.sh wrote would hide the package's one.
+rm -f /etc/systemd/system/gpuq-.slice.d/10-gpuq.conf
 old=/etc/systemd/system/gpuq.service
 if [ -f "$old" ] && [ ! -L "$old" ]; then
   rm -f /etc/systemd/system/multi-user.target.wants/gpuq.service

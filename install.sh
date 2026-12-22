@@ -171,6 +171,8 @@ if [[ $DRY == 0 ]]; then
   chmod 0644 /etc/gpuq/system
 fi
 run install -m 0644 -o root -g root "$SRC/systemd/gpuq.service" "$UNIT"
+run install -d -m 0755 -o root -g root /etc/systemd/system/gpuq-.slice.d
+run install -m 0644 -o root -g root "$SRC/systemd/gpuq-slice.conf" /etc/systemd/system/gpuq-.slice.d/10-gpuq.conf
 run systemctl daemon-reload
 run systemctl enable gpuq.service
 run systemctl restart gpuq.service

@@ -61,7 +61,7 @@ def compute(rows, now, days, gpu_mb):
         name, start = view.pattern([r["name"].strip() for r in rs])
         inline = " -c" in key or not key.strip()
         k = dict(name=name if inline and start >= 3 else key.strip(), runs=len(rs), gpu_hours=hours(rs),
-                 failed=sum(r["state"] == "FAILED" for r in rs), asked_mb=mem, gpus=ngpus,
+                 failed=sum(r["state"] == "FAILED" and not r.get("killed") for r in rs), asked_mb=mem, gpus=ngpus,
                  used_mb=max(r["peak_mb"] or 0 for r in rs),
                  took_s=statistics.median(r["end_ts"] - r["start_ts"] for r in good),
                  est_s=statistics.median([r["est_s"] for r in good if r["est_s"]] or [0]))

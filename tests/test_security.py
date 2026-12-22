@@ -272,7 +272,7 @@ def test_m3_each_job_gets_its_own_unit(env, tmp_path):
     args = [a for a in fake_systemd_runs(tmp_path) if f"--job={j}.0" in a][-1]
     uid = os.getuid()
     tag = store.get_config(store.connect(), "unit_tag")
-    assert {f"--slice=user-{uid}.slice", f"--unit=gpuq-{tag}-{j}-0.service"} <= set(args)
+    assert {f"--slice=gpuq-u{uid}.slice", f"--unit=gpuq-{tag}-{j}-0.service"} <= set(args)
     assert "--scope" not in args
     # No --uid: systemd-run runs as root with the fixed environment, and the
     # wrapper switches to the user inside the unit (round 2, N1).

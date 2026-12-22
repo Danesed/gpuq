@@ -7,10 +7,71 @@ import time
 
 import pytest
 
-from gpuq import cli, gpu, limits, ops, sched, store
+from gpuq import cli, gpu, limits, ops, past, sched, store
 
 FAKE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fake_nvidia_smi.py")
 FAKE_SD = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fake_systemd.py")
+RUN = f"{os.getpid()}.{time.time_ns()}"
+os.environ["GPUQ_TEST_RUN"] = RUN  # every process that this test run starts inherits it
+
+
+def proc(pid):
+    """(state, parent, process group) of a live process, else None. Not through
+    gpuq's own functions, which tests replace."""
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as f:
+            state, parent, pgid = f.read().rsplit(b")", 1)[1].split()[:3]
+    except OSError:
+        return None
+    return None if state in b"ZX" else (state, int(parent), int(pgid))
+
+
+def ours(pid):
+    """Did this test run start the process pid? It has RUN in its environment,
+    or it runs this checkout's wrapper (whose environment is fixed), or that
+    is true of one of its parents. A process that has just ended is no one's."""
+    while pid != os.getpid():
+        try:
+            with open(f"/proc/{pid}/environ", "rb") as f, open(f"/proc/{pid}/cmdline", "rb") as g:
+                if f"GPUQ_TEST_RUN={RUN}".encode() in f.read().split(b"\0") or \
+                        sched.WRAP.encode() in g.read().split(b"\0"):
+                    return True
+        except OSError:
+            pass
+        st = proc(pid)
+        if st is None or st[1] <= 1:
+            return False
+        pid = st[1]
+    return True
+
+
+@pytest.fixture(autouse=True, scope="session")
+def signals_stay_inside():
+    """No test signals a process that this test run did not start. On
+    2026-12-22 a test called os.kill(-1, SIGTERM): it ended every process of
+    the user, 21 running jobs of the real queue among them."""
+    kill, killpg = os.kill, os.killpg
+
+    def check(call, pid, sig, targets):
+        for _ in range(20):  # a process that is just starting a program shows no environment
+            other = [p for p in targets if not ours(p) and proc(p)]
+            if not sig or pid <= 1 or not other:
+                break
+            time.sleep(0.05)
+        if sig and (pid <= 1 or other):
+            pytest.fail(f"a test tried {call}({pid}, {sig}): not a process of this test run {other}")
+
+    def safe_kill(pid, sig):
+        check("os.kill", pid, sig, [pid])
+        return kill(pid, sig)
+
+    def safe_killpg(pgid, sig):
+        check("os.killpg", pgid, sig, [
+            p for p in map(int, filter(str.isdigit, os.listdir("/proc"))) if (proc(p) or [0] * 3)[2] == pgid])
+        return killpg(pgid, sig)
+    os.kill, os.killpg = safe_kill, safe_killpg
+    yield
+    os.kill, os.killpg = kill, killpg
 
 
 class Env:
@@ -123,6 +184,8 @@ def env(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     sched.TOPO.clear()     # caches of the process: each test starts fresh
     limits.CACHE.clear()
+    for cache in (past._stamps, past._runs, past._names, past._times):
+        cache.clear()
     monkeypatch.setitem(ops._GPU_CACHE, "t", 0.0)
     monkeypatch.setattr(ops, "_plan_budget", {})  # refused-plan budgets are per test
     e = Env(tmp_path)

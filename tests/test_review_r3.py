@@ -336,8 +336,8 @@ def test_r3_2_barrier_gives_a_reason_and_has_a_maximum_hold(env, monkeypatch):
     monkeypatch.setenv("GPUQ_STARVE", "0")
     monkeypatch.setenv("GPUQ_BARRIER_MAX", "3600")
     s, run = one_gpu_with_a_running_job(env, service=False)
-    big = submit(env, ["true"], mem="50G")
-    small = submit(env, ["true"], mem="1G")
+    big = submit(env, ["true"], mem="90G")
+    small = submit(env, ["true"], mem="5G")
     for _ in range(3):
         s.tick()
     assert env.job(small)["state"] == "PENDING"

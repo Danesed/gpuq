@@ -20,6 +20,7 @@ install -m 0755 bin/gq bin/gpuq "$D/opt/gpuq/bin/"
 install -m 0644 LICENSE "$D/opt/gpuq/"
 install -m 0644 LICENSE "$D/usr/share/doc/gpuq/copyright"
 install -m 0644 systemd/gpuq.service "$D/usr/lib/systemd/system/"
+install -Dm 0644 systemd/gpuq-slice.conf "$D/usr/lib/systemd/system/gpuq-.slice.d/10-gpuq.conf"
 printf 'version=%s\ncommit=%s\npackage=deb\n' "$VERSION" "$COMMIT" > "$D/opt/gpuq/VERSION"
 for name in gq gpuq; do
   printf '#!/bin/sh\nexec /usr/bin/python3 -I /opt/gpuq/bin/%s "$@"\n' "$name" > "$D/usr/bin/$name"

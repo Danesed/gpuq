@@ -519,6 +519,7 @@ function endKind(b) {  // how the end of a bar is known (the same rule as the te
 function waits(reason) {  // the scheduler's reason, as a person would say it
   const [kind, what] = String(reason).split(": ");
   if (kind === "wait" && /^after(-any)? /.test(what || "")) return "after #" + what.split(" ")[1];
+  if (kind === "wait" && /^behind starving job /.test(what || "")) return `behind #${what.split(" ")[3]}, which has waited long`;
   if (kind === "wait") return "waits for " + (what === "GPU free" || what === "GPU" ? "a free GPU" : what);
   if (kind === "trigger") return "waits for a " + what;
   return reason;
@@ -532,7 +533,7 @@ function infoText(j, b, now) {  // what a user wants to know next about a job
   } else if (st === "queued" || st === "trigger") {
     if (b.state === "queued" && b.start) bits.push("starts ~" + tm(b.start));
     if (j.reason) bits.push(waits(j.reason));
-  } else if (st === "held") bits.push("held");
+  } else if (st === "held") bits.push(String(j.reason || "").startsWith("held: ") ? j.reason : "held");
   else if (st === "done") bits.push("ended " + tm(j.end_ts));
   else if (st === "failed") bits.push(j.reason || "failed");
   return bits.join(" · ");

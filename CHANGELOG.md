@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.2.1
+
+**Safety**
+- A test of 0.1 and 0.2.0 could end every process of the user who ran the test suite
+  (`os.kill(-1, SIGTERM)`, a race in `tests/test_ux.py`). Do not run the tests of those versions on a
+  machine with real work. Now no test can signal a process that it did not start.
+- Jobs run in `gpuq-uUID.slice`, not in the slice of your login sessions: `loginctl kill-user` does
+  not end them. Limits that an admin set in `user-.slice.d/` must be copied to `gpuq-.slice.d/`.
+
+**Memory and time**
+- Learned from the 5 most similar earlier commands, not from the last 5 runs of the script. On 1400
+  real jobs 6 to 12 % go over the learned memory; it was 19 to 22 %.
+- `--mem auto`, also for queued jobs: `gq set 14-18 --mem auto`.
+- A job over the memory it asked for is reported once (`OVER_MEMORY`).
+- The forecast uses similar runs before `--est`, and shows `?` when the time is not known.
+
+**Queue**
+- `gq requeue ID` stops a job, or takes an ended one, and queues it again with the same id.
+- `gq free 0` keeps your jobs off GPU 0 until `gq free 0 --undo`.
+- A large job that waits long keeps only the GPUs it may use. Other jobs go on starting elsewhere,
+  and beside it if they surely do not delay it. Before, it stopped the whole queue.
+- Jobs killed from outside are shown as `killed` (JSON: `killed` 1, `state` still FAILED). If all your
+  running jobs are killed together, they are queued again once.
+- After 3 failures in a row within a minute each, the queued jobs of that script are put on hold;
+  `gq wait` ends for them with exit code 1.
+- 1000 waiting jobs per user instead of 100.
+
 ## 0.2.0
 
 **Manage queued jobs**

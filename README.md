@@ -172,7 +172,7 @@ after = ["eval"]
 
 A plan can also be YAML (with PyYAML), or a text file with one command per line
 ([examples/sweep.txt](examples/sweep.txt)). `gq plan --chain FILE` runs the lines one after another.
-A plan is queued all at once or not at all: if it would take you over the cap of 100 waiting
+A plan is queued all at once or not at all: if it would take you over the cap of 1000 waiting
 jobs, nothing is queued and `gq plan` says so.
 
 **A sweep, or the shards of one evaluation:** `{i}` is the item, `{n}` how many there are. All
@@ -209,8 +209,18 @@ or when a log line appears: `gq run --when-log logs/status.log:^ALL_DONE$ python
 gq set 14 --gpu 2 --prio 5      # on GPU 2, and earlier (also --mem, --cores, --mode, --est)
 gq set 14 --gpu any             # on any GPU again
 gq move 14 --first              # ahead of your other jobs (or --last, --before 11, --after 11)
+gq set 14-18 --mem auto         # the memory that similar earlier runs used
 gq hold 14 / gq release 14 / gq cancel 14 / gq retry 14   # a retry with --log writes LOG.NEWID
+gq requeue 14                   # stop it (or take an ended one) and queue it again: same id
 ```
+
+`gq requeue` starts the job from zero under its old id, so a script that waits for it, and the jobs
+`--after` it, just wait longer. `gq retry` makes a copy with a new id.
+
+**Leave a GPU to somebody:** `gq free 0`. Your queued and new jobs use the other GPUs, also those
+with `--gpu-ids any` or only GPU 0. It asks if your jobs that run there must stop and start again
+from zero elsewhere (`--yes`; `--wait` lets them finish). `gq free 0 --undo` brings everything
+back: what each job asked for was never changed. Other users are not affected.
 
 Each of them takes several jobs: ids (`14 15`), a range (`14-18`) or a name (`'lr_*'`). A
 range or a name means only your own jobs; `gq cancel` with a name lists them and asks first
@@ -339,8 +349,8 @@ How to read it:
   the GPU's size, coloured by the user who holds the most); `·` = no job of ours (idle).
 - One row per job that shares the GPU; labels never overlap (a long name is cut in the
   middle, so its tail stays visible). A running job is solid (`█`) up to now, then its
-  forecast rest (`▓`). If its end is unknown (no `--est`, no earlier runs, or past its
-  estimate), it fades (`▓▒░`) and says `ends ?`: gpuq never shows a made-up time. `~` marks an
+  forecast rest (`▓`). If its end is unknown (no `--est` and no similar runs that agree, or past
+  its estimate), it fades (`▓▒░`) and says `ends ?`: gpuq never shows a made-up time. `~` marks an
   end estimated from earlier runs. Queued jobs are dashed (`╌`), with their forecast start
   (`at 16:25`); finished ones are a thin line (`─`), failed ones red with `✕`.
 - The CPU lane is the cores in use against the core pool; WAIT lists the jobs with no
@@ -420,9 +430,10 @@ Job B asks for 32 GB: it does not fit on GPU 2. Job C asks for 20 GB: it fits. I
 larger job.
 
 A job that waits more than 30 minutes for memory stops the jobs behind it from jumping ahead
-(within its priority), so large jobs do not starve. The jobs behind it show the reason
-`wait: behind starving job N`. Three rules keep this barrier from stopping the queue for
-nothing:
+on the GPUs it may use, so large jobs do not starve. Jobs go on starting on the other GPUs, and also
+on those GPUs if they are small enough to surely not delay it: whichever of the running jobs end
+first, the large one still fits. The others show the reason `wait: behind starving job N`. Three
+rules keep this barrier from stopping the queue for nothing:
 
 - It holds only if the job would fit once gpuq's own jobs end. A job that waits for memory
   held by other programs never stops the queue, and a server (vLLM, SGLang, TGI, or any
@@ -471,7 +482,9 @@ Differences that come from running under a scheduler, not from a choice:
 - The job runs in its own session, with no controlling terminal (`setsid`). Its output goes
   to files (the `gpuq` prefix copies them back to your terminal).
 - In system mode each job is its own transient systemd service, `gpuq-TAG-ID-ATTEMPT.service`
-  (TAG: a random tag of this installation), in your `user-UID.slice`. It is started by the service manager, not by the daemon, so it
+  (TAG: a random tag of this installation), in `gpuq-uUID.slice`: not in
+  the slice of your login sessions, so that ending those (`loginctl kill-user`) does not end your
+  jobs. It is started by the service manager, not by the daemon, so it
   does not inherit the daemon's sandbox, `NoNewPrivileges` or process limit (setuid programs
   such as `sudo` work as in your shell). In private mode the job is a child of your own
   scheduler, in its own session.
@@ -500,6 +513,15 @@ and keeps all its free memory reserved. It measures the job's real peak every fe
 The next run of the same script (same user) asks for that peak + 10 % + 512 MB, so it packs
 well. The same history gives the cores and the duration. Until a command has a history, its
 GPU looks mostly reserved: that is this rule, not waste. Give `--mem` to skip it.
+
+One script with another model may need ten times the memory. So gpuq compares the words of the
+command with the last 100 runs of the script, and the 5 most similar decide. If a named option is
+new for the script (`--model big`) but other scripts of yours used it, their peaks count too. On
+1400 real jobs, 6 to 12 % went over a memory learned this way (19 to 22 % when only the last 5 runs
+of the script counted). `--mem auto` asks for it by name, also in `gq set`.
+
+A job that goes over the memory it asked for by more than 2 % is reported once: a notification
+(`gq notify`), an `OVER_MEMORY` event and a note in `gq`. It is not stopped.
 
 ### Docker
 
@@ -549,9 +571,17 @@ Triggers are checked with your own permissions.
   the log shows a CUDA out-of-memory error, gpuq runs the command once more and changes
   exactly one thing: another GPU if one is allowed, else 25 % more reserved memory. A second
   OOM is a failure. Use it only for commands that can safely run twice. The retry counts in
-  your 100 waiting jobs: with a full queue the job fails instead ("not retried: your queue is
+  your 1000 waiting jobs: with a full queue the job fails instead ("not retried: your queue is
   full").
 - **Any other non-zero exit** is a failure. No retry.
+- **Killed from outside.** A job ended by a SIGTERM, SIGKILL or SIGHUP that did not come from gpuq is
+  shown as `killed`, not `failed` (in JSON: `state` FAILED with `killed` 1). If all your running
+  jobs, at least two, are killed within 15 seconds (a reboot, `kill -1`), gpuq queues them again
+  once, with the same ids. If only some are killed it does nothing: `gq requeue ID` starts them again.
+- **A script that always fails.** After 3 failures in a row, each within a minute, the queued jobs of
+  the same script are put on hold and you are notified. Fix it, then `gq release`. For `sh -c` and
+  `python -c` the first `.py` or `.sh` file they name counts; without one there is no pause. `gq wait`
+  ends for a job on hold this way, with exit code 1.
 - **Silent success.** With `--expect FILE`, exit 0 without that file is a failure.
 - **Cancel** stops the whole job and nothing else: its systemd unit in system mode
   (`systemctl kill`), every process group of its session in private mode. SIGTERM, then
@@ -575,8 +605,11 @@ Triggers are checked with your own permissions.
 
 `gq gantt`, `gq top` and `gq ui` show when queued jobs will probably start. gpuq replays its
 own admission rules (priority, order, memory packing, reservations, modes, cores, pins and
-dependencies) on the current state, using each job's duration: `--est`, else the median of
-your earlier runs of the same command, else 1 hour (then the bar is marked as an estimate).
+dependencies) on the current state, using each job's duration: the median of your 5 most
+similar earlier runs if they agree (within a factor of 4), else `--est`. History comes first because
+people ask for far more than a job takes: on 250 real jobs where both were known, `--est` was right within
+a factor of 2 for 29 %, history for 79 %. If neither is known, gpuq says `?` and counts 1 hour (or what the few
+earlier runs took) only to place the jobs behind it.
 Jobs that wait for a trigger or are held cannot be forecast; they are shown apart. Every
 change (`gq set`, `gq move`, a new job) shows up at once. Only the first 200 queued jobs are
 simulated (each simulated end looks at the whole queue again, so the cost grows with the
@@ -664,7 +697,7 @@ Each job runs as a transient systemd service in `user-<uid>.slice`, started thro
 `SupplementaryGroups=GROUP` to the unit; otherwise the daemon logs a warning at start (it
 never refuses to start on this check) and `gq doctor` says why.
 
-Caps that protect the daemon (operators: `gq caps`): `--max-queued 100` jobs per user that
+Caps that protect the daemon (operators: `gq caps`): `--max-queued 1000` jobs per user that
 have not started yet (queued, held, or waiting for a trigger or a dependency; running jobs do
 not count), `--max-rows 5000` rows per user, `--max-spec-mb 64` MiB of private job files per user, `--max-user-prio 100`
 (higher priorities need an operator). The daemon also refuses new jobs while the state
@@ -787,6 +820,8 @@ systemd (a short unit for each helper) is not in the numbers.
 | `gq ls [-a] [-m] [--json]` (or `gq list`) | List jobs (all / only mine). |
 | `gq show ID [-v] [--json]`, `gq logs ID [-n N]` | One job (`-v`: every stored field); the log. |
 | `gq cancel`, `hold`, `release`, `retry` ID… | Act on your jobs. An ID is `14`, a range `14-18` or a name `'lr_*'` (also below). |
+| `gq requeue ID…` | Stop a running job, or take an ended one, and queue it again with the same id. |
+| `gq free [GPUS] [--undo] [--wait] [--yes]` | Keep your jobs off some GPUs; without GPUs: show which. |
 | `gq set ID… [--gpu] [--prio] [--mem] [--cores] [--mode] [--est]` | Change queued jobs (`--est`: also running ones). |
 | `gq move ID… --first`, `--last`, `--before ID`, `--after ID` | Reorder your queued jobs. |
 | `gq gantt`, `gq top`, `gq ui`, `gq events` | Views. |
@@ -853,7 +888,7 @@ shared GPU server where people want to queue experiments with no setup.
 - No quotas and no fair share (on purpose). Only caps that protect the daemon itself: at most
   256 KiB per submit request (command and environment), 64 KiB for any other request,
   4 KiB per text field (folder, log, name, triggers), 128 KiB per argument or variable,
-  64 ids per `--after` list; per user 100 jobs waiting to start (also those still starting),
+  64 ids per `--after` list; per user 1000 jobs waiting to start (also those still starting),
   5000 rows, 10 000 events and 64 MiB of job files. Every request is checked against one
   schema (types, lengths, counts); unknown fields are refused. Every stored column has a
   bound that the database itself enforces (for example 255 bytes for the command name). Every

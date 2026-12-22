@@ -305,13 +305,26 @@ def children(pid):
     return out
 
 
+def slice_of(uid):
+    """The slice of a user's jobs. Not user-UID.slice, where the login sessions
+    are: ending those (loginctl kill-user, terminate-user) must not end jobs."""
+    return f"gpuq-u{int(uid)}.slice"
+
+
+def slices_of(uid):
+    """[(slice, its cgroup)]: today's, and that of jobs started before 0.2.1."""
+    old = f"user-{int(uid)}.slice"
+    return [(slice_of(uid), f"gpuq.slice/{slice_of(uid)}"), (old, f"user.slice/{old}")]
+
+
 UNIT_RE = None
 
 
 def unit_job(pid):
     """(uid, tag, job id, attempt) of the gpuq unit that holds pid, or None.
     Only the exact place where the daemon puts a job counts: the cgroup
-    0::/user.slice/user-UID.slice/gpuq-TAG-ID-ATTEMPT.service (or below it).
+    0::/gpuq.slice/gpuq-uUID.slice/gpuq-TAG-ID-ATTEMPT.service (or below it;
+    for a job started before 0.2.1: 0::/user.slice/user-UID.slice/...).
     A unit of the same name that a user starts with systemd-run --user lives
     under user@UID.service and does not match (R5-2). The caller checks uid,
     tag and attempt against the job's row. From /proc/PID/cgroup
@@ -319,8 +332,8 @@ def unit_job(pid):
     global UNIT_RE
     import re
     if UNIT_RE is None:
-        UNIT_RE = re.compile(r"0::/user\.slice/user-(\d+)\.slice/gpuq-([0-9a-f]{8})-(\d+)-"
-                             r"(\d+)\.service(/.*)?")
+        UNIT_RE = re.compile(r"0::/(?:gpuq\.slice/gpuq-u|user\.slice/user-)(\d+)\.slice/"
+                             r"gpuq-([0-9a-f]{8})-(\d+)-(\d+)\.service(/.*)?")
     try:  # a user may name cgroups in their own subtree with any bytes (R8-1)
         lines = osread.lines(f"/proc/{int(pid)}/cgroup")
     except OSError:
@@ -361,7 +374,11 @@ CGROUP_ROOT = "/sys/fs/cgroup"
 def unit_cpu(uid, unit):
     """CPU seconds used so far by every process of a job's systemd unit (its
     cgroup's cpu.stat, usage_usec), or None if it cannot be read (D6-2)."""
-    return cgroup_cpu(f"user.slice/user-{int(uid)}.slice/{unit}")
+    for _, where in slices_of(uid):
+        used = cgroup_cpu(f"{where}/{unit}")
+        if used is not None:
+            return used
+    return None
 
 
 def box_cpu(cid):
@@ -383,11 +400,13 @@ def cgroup_cpu(cgroup):
 
 def unit_pids(uid, unit):
     """The processes of a job's systemd unit ([] if they cannot be read)."""
-    try:
-        return [int(x) for x in osread.read_bytes(
-            f"{CGROUP_ROOT}/user.slice/user-{int(uid)}.slice/{unit}/cgroup.procs").split()]
-    except (OSError, ValueError):
-        return []
+    for _, where in slices_of(uid):
+        try:
+            return [int(x) for x in osread.read_bytes(
+                f"{CGROUP_ROOT}/{where}/{unit}/cgroup.procs").split()]
+        except (OSError, ValueError):
+            pass
+    return []
 
 
 def group_alive(pgid):

@@ -179,6 +179,8 @@ OPS = {
     "hold": ({"id": ID, "on": Bool}, MAX_OTHER),
     "cancel": ({"id": ID, "grace": Num(0, 60)}, MAX_OTHER),
     "retry": ({"id": ID}, MAX_OTHER),
+    "requeue": ({"id": ID, "grace": Num(0, 60)}, MAX_OTHER),
+    "free": ({"gpus": Str(256), "on": Bool}, MAX_OTHER),
     "signal": ({"id": ID, "sig": SHORT, "whom": SHORT}, MAX_OTHER),
     "status": ({"id": ID}, MAX_OTHER),
     "set_config": ({"gpus": Str(256), "cores": Str(1024), "reserve": Str(1024),

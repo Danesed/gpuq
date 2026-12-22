@@ -11,11 +11,10 @@ import json
 import math
 import os
 import re
-import statistics
 import time
 from typing import NamedTuple
 
-from . import gpu, osread, sched, store
+from . import gpu, osread, past, sched, store
 from .store import ints
 
 QUEUED = ("PENDING", "HELD")
@@ -47,7 +46,7 @@ ENV_NAME = re.compile(r"[^=\0]+")
 # root-owned state folder. Operators change them with store config keys
 # max_queued, max_spec_mb, max_user_prio; GPUQ_MIN_FREE_MB in the daemon's env.
 MAX_JOB_BYTES = 256 << 10      # argv + environment of one job
-MAX_QUEUED = 100               # jobs per user not started yet (round 5)
+MAX_QUEUED = 1000              # jobs per user not started yet (round 5)
 MAX_SPEC_MB = 64               # private job files per user
 MAX_USER_PRIO = 100            # above it: operators only
 MAX_FIELD = 4096               # bytes of one path or text field (PATH_MAX)
@@ -155,23 +154,6 @@ def name_for(cmd):
     stem = key.rsplit(".", 1)[-1] if i and cmd[i - 1] == "-m" else key
     stem = re.sub(r"\.(py|sh|ipynb|jl|R)$", "", stem)
     return (stem + " " + " ".join(cmd[i + 1:])).strip()[:48]
-
-
-def learn(db, key, uid):
-    """Defaults from this user's last 5 successful runs of the same command."""
-    rows = db.execute(
-        "SELECT peak_mb, cpu_s, start_ts, end_ts FROM jobs WHERE state='DONE' AND key=? "
-        "AND uid=? AND start_ts IS NOT NULL ORDER BY id DESC LIMIT 5", (key, uid)).fetchall()
-    if not rows:
-        return {}
-    out = {"runs": len(rows), "est_s": statistics.median(r[3] - r[2] for r in rows)}
-    peaks = [r[0] for r in rows if r[0]]
-    if peaks:  # measured peak + 10 % + 512 MiB, rounded up to 256 MiB
-        out["mem_mb"] = int(math.ceil((max(peaks) * 1.10 + 512) / 256) * 256)
-    used = [r[1] / max(1.0, r[3] - r[2]) for r in rows if r[1]]
-    if used:
-        out["cores"] = max(1, min(32, math.ceil(max(used))))
-    return out
 
 
 # ---------------------------------------------------------------- submit
@@ -287,17 +269,17 @@ def check_job(db, ctx, cmd, env, cwd, umask=0o022, mem=None, gpus=1, gpu_ids=Non
     # U+FFFD there. The job file keeps the exact bytes (R9-4).
     shown = [osread.shown(os.fsencode(a)) for a in cmd]
     key, notes = cmd_key(shown), []
-    hist = learn(db, key, ctx.uid)
-    learning = 0
-    if mem is not None:
+    hist = past.learn(db, ctx.uid, key, shown)
+    learning, peak = 0, None
+    if mem not in (None, "auto"):
         mem_mb = mem_of(mem)
     elif mem_frac is not None:
         mem_mb = frac_mem(float(mem_frac), pins, gpus)
         notes.append(f"memory {store.fmt_mem(mem_mb)} per GPU (the server's memory fraction "
                      f"{float(mem_frac):g} of the GPU)")
     elif "mem_mb" in hist and not service:
-        mem_mb = hist["mem_mb"]
-        notes.append(f"memory {store.fmt_mem(mem_mb)} (peak of {hist['runs']} earlier runs)")
+        mem_mb, peak = never_fits(db, hist["mem_mb"], gpus, pins, hist["peak_mb"]), hist["peak_mb"]
+        notes.append(f"memory {store.fmt_mem(mem_mb)} {learned_from(hist)}")
     elif mode == "reserved":
         mem_mb = 0
     else:
@@ -308,7 +290,7 @@ def check_job(db, ctx, cmd, env, cwd, umask=0o022, mem=None, gpus=1, gpu_ids=Non
         cores = hist.get("cores", int(os.environ.get("GPUQ_DEFAULT_CORES", 4)))
         if "cores" in hist:
             notes.append(f"{cores} cores (from earlier runs)")
-    never_fits(db, mem_mb, gpus, pins)
+    never_fits(db, mem_mb, gpus, pins, peak)
     # Others see only `pubname`: the chosen name, or the program or script name
     # (the default name holds the arguments, which may hold a secret).
     pubname = store.clean(str(name or key))[:80]
@@ -636,17 +618,25 @@ def make_room(db, uid, spec):
     return size
 
 
-def never_fits(db, mem_mb, ngpus, pins):
+def learned_from(hist):
+    if hist["new"]:
+        return (f"(first run here with {', '.join(hist['new'])}: the highest peak of this "
+                "script and of the others that had it)")
+    return f"(peak of {hist['runs']} earlier runs, the most similar)"
+
+
+def never_fits(db, mem_mb, ngpus, pins, peak=None):
     """Refuse a job that no allowed GPU can ever hold: its memory per GPU is
     above every allowed GPU's size minus the headroom, or it asks for more GPUs
     than are allowed. (Such a job would wait forever.) If the GPUs cannot be
-    read now, the scheduler still reports it as "never fits"."""
+    read now, the scheduler still reports it as "never fits". Return the memory:
+    for a learned one, whose measured peak fits, at most what the GPU offers."""
     try:
         gpus = read_gpus_cached(30.0)
     except Exception:  # noqa: BLE001 - no GPU data: the scheduler checks it later
-        return
+        return mem_mb
     if not gpus:
-        return
+        return mem_mb
     allowed = [g for g in sched.allowed_gpus(db, gpus) if not pins or g in ints(pins)]
     if len(allowed) < ngpus:
         raise UserError(f"this job can never fit: it asks for {ngpus} GPU(s), and only "
@@ -654,11 +644,14 @@ def never_fits(db, mem_mb, ngpus, pins):
                         " (see gq gpus)")
     hr = sched.headroom(db, gpus)
     cap = sorted((gpus[g]["total"] - hr.get(g, 0) for g in allowed), reverse=True)
+    if peak and peak <= cap[ngpus - 1]:
+        return min(mem_mb, cap[ngpus - 1])
     if mem_mb and cap[ngpus - 1] < mem_mb:
         raise UserError(f"this job can never fit: it asks for {store.fmt_mem(mem_mb)} per GPU, "
                         f"and the largest allowed GPU offers {store.fmt_mem(max(cap[0], 0))} "
                         "(its size minus the headroom). Ask for less memory, e.g. "
                         f"--mem {store.fmt_mem(max(cap[ngpus - 1], 0))}")
+    return mem_mb
 
 
 def frac_mem(frac, pins, ngpus):
@@ -706,7 +699,16 @@ def set_job(db, ctx, id, prio=None, gpu_ids=None, mode=None, est=None, mem=None,
         if mode not in ("shareable", "reserved"):
             raise UserError("mode must be shareable or reserved")
         new["mode"] = mode
-    if mem is not None:
+    peak = None
+    if mem == "auto":
+        hist = past.learn(db, r["uid"], r["key"], r["cmd"])
+        if "mem_mb" not in hist:
+            raise UserError(f"job {id}: no earlier run of this script has a measured memory; "
+                            "give a number, e.g. --mem 20G")
+        peak = hist["peak_mb"]
+        new["mem_mb"], new["learn"] = never_fits(
+            db, hist["mem_mb"], r["ngpus"], new.get("gpu_ids", r["gpu_ids"]), peak), 0
+    elif mem is not None:
         new["mem_mb"], new["learn"] = mem_of(mem), 0
     if cores is not None:
         new["cores"] = bounded(cores, 0, 1024, "--cores")
@@ -716,7 +718,8 @@ def set_job(db, ctx, id, prio=None, gpu_ids=None, mode=None, est=None, mem=None,
     if not new:
         return {"id": id}
     if "gpu_ids" in new or "mem_mb" in new:
-        never_fits(db, new.get("mem_mb", r["mem_mb"]), r["ngpus"], new.get("gpu_ids", r["gpu_ids"]))
+        never_fits(db, new.get("mem_mb", r["mem_mb"]), r["ngpus"], new.get("gpu_ids", r["gpu_ids"]),
+                   peak)
     change_queued(db, id, new, states)
     store.event(db, "SET", id, by=ctx.user, uid=ctx.uid, prio=prio, gpu_ids=gpu_ids,
                 mode=mode, est=est, mem=mem, cores=cores)
@@ -817,7 +820,14 @@ def signal(db, ctx, id, sig, whom="leader"):
         return {"id": id, "state": "CANCELLED"}
     if r["state"] in ("ADMITTED", "STARTING"):
         return {"id": id, "state": r["state"], "sent": False}
+    # If it ends now, you did it: it was not killed from outside.
+    mark = r["state"] == "RUNNING" and sig in ("INT", "TERM", "HUP", "QUIT", "KILL") and \
+        db.execute("UPDATE jobs SET reason=? WHERE id=? AND state='RUNNING' AND reason IS NULL",
+                   (sched.SIGNAL_MARK, id)).rowcount
     sent = sched.signal_job(r, sched.SIGNALS[sig], whom)
+    if mark and not sent:
+        db.execute("UPDATE jobs SET reason=NULL WHERE id=? AND state='RUNNING' AND reason=?",
+                   (id, sched.SIGNAL_MARK))
     if sent:
         store.event(db, "SIGNAL", id, by=ctx.user, uid=ctx.uid, sig=sig, to=whom)
     return {"id": id, "state": r["state"], "sent": sent}
@@ -828,6 +838,62 @@ def status(db, ctx, id):
     r = own(db, ctx, id)
     return {k: r[k] for k in ("id", "state", "reason", "gpus", "cpus", "exit_code", "attempt",
                               "pid", "exitf")}
+
+
+def requeue(db, ctx, id, grace=10.0):
+    """Queue one of your jobs again under the same id: a running one is
+    stopped first, a finished one goes back as it is. It starts from zero."""
+    r = own(db, ctx, id)
+    if r["state"] in QUEUED:
+        raise UserError(f"job {id} is queued already" + (
+            f" (on hold: gq release {id})" if r["state"] == "HELD" else ""))
+    if not store.load_spec(id, ctx.uid):
+        raise UserError(f"job {id}: its private command file is gone (kept for 7 days); "
+                        "submit it again")
+    check_prio(db, ctx, r["prio"])
+    if r["state"] in store.TERMINAL:
+        db.execute("BEGIN IMMEDIATE")  # the queue cap holds also against parallel calls
+        try:
+            # a gpuq CMD: its client has gone, so the output is not streamed any more
+            sched.back_to_queue(db, id, r["state"], "requeued", proxy=0, relaunched=0)
+            check_queued(db, ctx.uid, 0)  # with the jobs after it, which wait again
+            db.execute("COMMIT")
+        except BaseException:
+            db.execute("ROLLBACK")
+            raise
+        return {"id": id, "state": "PENDING"}
+    if r["state"] != "RUNNING":
+        raise UserError(f"job {id} is starting now: try again in a moment")
+    st = sched.cancel(db, id, min(max(float(grace), 0.0), 60.0), by=ctx.user, by_uid=ctx.uid,
+                      again=True)
+    if st == "NOT_SENT":
+        raise UserError(f"job {id}: the stop signal could not be sent: it runs on")
+    return {"id": id, "state": st}
+
+
+def free(db, ctx, gpus=None, on=True):
+    """Close GPUs to your own jobs, or open them again (on=False; no gpus:
+    all). Your queued jobs use the other GPUs meanwhile. Return the closed
+    GPUs and your jobs that still run there."""
+    key = f"free:{ctx.uid}"
+    now = set(ints(store.get_config(db, key, "")))
+    if gpus or not on:
+        ask = set(ints(pin_spec(gpus) or "")) if gpus else now
+        new = now | ask if on else now - ask
+        if on:
+            allowed = set(sched.allowed_gpus(db, read_gpus_cached()))
+            if ask - allowed:
+                raise UserError(f"there is no GPU {','.join(map(str, sorted(ask - allowed)))} for jobs "
+                                f"(there are {','.join(map(str, sorted(allowed)))})")
+            if not allowed - new:
+                raise UserError("that leaves no GPU to your jobs; to stop your queue: gq hold '*'")
+        now = new
+        store.set_config(db, key, ",".join(map(str, sorted(now))))
+        store.event(db, "FREE", 0, by=ctx.user, uid=ctx.uid, closed=",".join(map(str, sorted(now))) or "none")
+    left = [r["id"] for r in db.execute("SELECT id, gpus FROM jobs WHERE uid=? AND state IN "
+                                        "('ADMITTED','STARTING','RUNNING') ORDER BY id", (ctx.uid,))
+            if now & set(ints(r["gpus"] or ""))]
+    return {"closed": sorted(now), "running": left}
 
 
 def retry(db, ctx, id):
@@ -859,7 +925,7 @@ def retry_row(db, ctx, id, r, spec):
             "expect service port pubname retry_oom").split()
     cur = db.execute(f"INSERT INTO jobs({','.join(keep)}, seq, state, log, submit_ts) "
                      f"VALUES({','.join('?' * len(keep))}, 0, 'PENDING', '', ?)",
-                     [r[k] for k in keep] + [time.time()])
+                     [0 if k == "mem_mb" and r["learn"] else r[k] for k in keep] + [time.time()])
     new = cur.lastrowid
     for k in ("log", "out", "err"):
         if spec.get(k):
@@ -1099,6 +1165,7 @@ def snapshot(db, ctx, days=2.0, finished=VIEW_FINISHED, cancelled=True):
             gpu.warn(f"job {r['id']} left out of the snapshot: {e!r}")
     used_cores = set().union(*(store.parse_cpus(j["cpus"] or "") for j in running))
     return dict(now=now, me=whoami(db, ctx), config=config(db, ctx), gpus=cards, jobs=jobs,
+                closed=sorted(sched.closed_gpus(db).get(ctx.uid, ())),
                 bars=[bar_view(b, db, ctx) for b in bars],
                 ended=dict(
                     count=db.execute("SELECT COUNT(*) FROM jobs WHERE end_ts > ?",

@@ -12,7 +12,7 @@ import time
 
 import pytest
 
-from gpuq import api, ops, store
+from gpuq import api, ops, past, store
 
 NOBODY = pwd.getpwnam("nobody").pw_uid
 DAEMON = pwd.getpwnam("daemon").pw_uid
@@ -150,8 +150,8 @@ def test_history_is_per_user(env):
     env.wait_state(env.sched(), j, "DONE")
     db = store.connect()
     db.execute("UPDATE jobs SET peak_mb=30000 WHERE id=?", (j,))
-    assert ops.learn(db, "true", ME)["mem_mb"] > 30000
-    assert ops.learn(db, "true", NOBODY) == {}
+    assert past.learn(db, ME, "true", ["true"])["mem_mb"] > 30000
+    assert past.learn(db, NOBODY, "true", ["true"]) == {}
     db.close()
 
 

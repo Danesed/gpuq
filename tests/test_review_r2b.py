@@ -136,7 +136,7 @@ def test_l2_duration_history_is_per_user(env):
                    " state, after_ok, after_any, log, submit_ts, start_ts, end_ts) VALUES"
                    "(?, 'u', 'train', 'train.py', '[]', '/', 1, 1, 0, 0, 'DONE', '[]', '[]',"
                    " '', ?, ?, ?)", (uid, now, now - dur, now))
-    j = {"uid": 4242, "key": "train.py", "name": "train", "est_s": None}
+    j = {"uid": 4242, "key": "train.py", "name": "train", "est_s": None, "cmd": "[]"}
     assert sched.duration(db, j) == (9999.0, True)
     j["uid"] = 777
     assert sched.duration(db, j)[0] == float(os.environ.get("GPUQ_DEFAULT_EST", 3600))

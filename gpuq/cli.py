@@ -218,17 +218,23 @@ def pick(words, states, named_in=None):
     return list(dict.fromkeys(ids)), named
 
 
+def sure(ids, does, done, ask):
+    """Show the jobs and ask. False: no. No terminal: refused without --yes."""
+    names = {r["id"]: r for r in api.call("jobs", ids=ids)}
+    text = "\n".join(f"  #{i} {clean(names[i]['name'])} ({view.state_of(names[i])}"
+                     + (f" for {view.run_time(names[i], time.time())}"
+                        if names[i]["state"] == "RUNNING" else "") + ")" for i in ids if i in names)
+    print(f"This {does} {len(ids)} jobs:\n{text}", file=sys.stderr)
+    if not sys.stdin.isatty():
+        raise UserError(f"nothing was {done}: add --yes to do it")
+    return input(f"{ask} [y/N] ").strip().lower() in ("y", "yes")
+
+
 def cmd_cancel(a):
     ids, named = pick(a.ids, LIVE)
-    if named and not a.yes:  # a pattern may name more than you think
-        names = {r["id"]: r for r in api.call("jobs")}
-        text = "\n".join(f"  #{i} {clean(names[i]['name'])} ({names[i]['state'].lower()})"
-                         for i in ids if i in names)
-        print(f"This cancels {len(ids)} jobs:\n{text}", file=sys.stderr)
-        if not sys.stdin.isatty():
-            raise UserError("nothing was cancelled: add --yes to cancel these jobs")
-        if input("Cancel them? [y/N] ").strip().lower() not in ("y", "yes"):
-            return print("nothing was cancelled")
+    # a pattern may name more than you think
+    if named and not a.yes and not sure(ids, "cancels", "cancelled", "Cancel them?"):
+        return print("nothing was cancelled")
     api.each(ids, lambda i: print(i, api.call("cancel", id=i, grace=a.grace)["state"]))
 
 
@@ -257,6 +263,10 @@ def cmd_wait(a):
             if r["state"] in store.TERMINAL:
                 print(view.ended(r), flush=True)
                 ok = ok and r["state"] == "DONE"
+                left.remove(jid)
+            elif r["state"] == "HELD" and (r["reason"] or "").startswith("held: "):
+                print(f"#{jid} on hold, {r['reason'][6:]}; then: gq release {jid}", flush=True)
+                ok = False
                 left.remove(jid)
         if not left or a.any and len(left) < total:
             return 0 if ok else 1
@@ -298,6 +308,41 @@ def cmd_retry(a):
                  lambda i: print(api.call("retry", id=i)["id"]))
     finally:
         api.ensure_agent()
+
+
+def requeue(ids):
+    try:
+        api.each(ids, lambda i: print(i, "queued again" if api.call("requeue", id=i)["state"] ==
+                                      "PENDING" else "stops, then it is queued again"))
+    finally:
+        api.ensure_agent()
+
+
+def cmd_requeue(a):
+    ids, named = pick(a.ids, ("RUNNING",) + store.TERMINAL, named_in=("RUNNING",))
+    if named and not a.yes and not sure(ids, "stops and starts again from zero", "changed",
+                                        "Requeue them?"):
+        return print("nothing was changed")
+    requeue(ids)
+
+
+def cmd_free(a):
+    """Keep your jobs off a GPU until --undo."""
+    r = api.call("free", on=not a.undo, **({"gpus": a.gpus} if a.gpus else {}))
+    gpus = ",".join(map(str, r["closed"]))
+    print(f"GPU {gpus} is closed to your jobs: they use the others. Undo: gq free {gpus} --undo"
+          if gpus else "no GPU is closed to your jobs")
+    if a.undo or not r["running"]:
+        return
+    ids = " ".join(map(str, r["running"]))
+    if a.wait or not a.gpus:
+        return print(f"still running there, to their end: {ids}")
+    if not a.yes and not sys.stdin.isatty():
+        return print(f"still running there: {ids}. To stop them and start them again from zero on "
+                     f"another GPU: gq requeue {ids}")
+    if a.yes or sure(r["running"], "stops and starts again from zero on another GPU", "stopped",
+                     "Requeue them? (no: they run there to their end)"):
+        requeue(r["running"])
 
 
 def edit(ids, change):
@@ -607,7 +652,8 @@ def cmd_doctor(a):
 
 
 def add_run_options(s, prefix=False):
-    s.add_argument("--mem", help="peak GPU memory per GPU, e.g. 40G (default: learned)")
+    s.add_argument("--mem", help="peak GPU memory per GPU, e.g. 40G (default: auto, learned "
+                   "from the most similar earlier runs)")
     s.add_argument("--gpus", type=int,
                    help="number of GPUs (default: from the launcher's options, else 1)")
     s.add_argument("--gpu-ids", help="only these GPUs, e.g. 2,3 (default: your prefs)")
@@ -625,7 +671,8 @@ def add_run_options(s, prefix=False):
     s.add_argument("--when-file", help="start when this path exists")
     s.add_argument("--when-log", help="start when PATH has a line matching REGEX")
     s.add_argument("--expect", help="output file; exit 0 without it is a failure")
-    s.add_argument("--est", help="expected duration, e.g. 3h (default: learned)")
+    s.add_argument("--est", help="expected duration, e.g. 3h (default: learned; similar "
+                   "earlier runs count more than this)")
     s.add_argument("--name", help="default: script name and arguments")
     s.add_argument("--cwd")
     s.add_argument("--env", action="append", help="K=V, repeatable")
@@ -696,12 +743,26 @@ def parser():
     for name, h in (("hold", "keep queued jobs from starting"), ("release", "undo hold"),
                     ("retry", "queue a copy of finished jobs")):
         sub.add_parser(name, help=h).add_argument("ids", nargs="+", metavar="ID", help=which)
+    s = sub.add_parser("requeue", help="stop running jobs, or take finished ones, and queue them "
+                       "again with the same id (from zero)")
+    s.add_argument("ids", nargs="+", metavar="ID", help=which + "; a name: running jobs")
+    s.add_argument("-y", "--yes", action="store_true", help="do not ask, also with a name")
+    s = sub.add_parser("free", help="keep your jobs off a GPU until --undo",
+                       description="Close GPUs to your jobs until --undo: queued and new jobs use the "
+                       "others, also jobs with --gpu-ids any or only this GPU. It asks if your jobs "
+                       "that run there must stop and start again from zero elsewhere. Without GPUs: "
+                       "show what is closed. Other users are not affected (operators: gq gpus).")
+    s.add_argument("gpus", nargs="?", metavar="GPUS", help="e.g. 0 or 0,1")
+    s.add_argument("--undo", action="store_true", help="open them again (without GPUS: all)")
+    s.add_argument("--wait", action="store_true", help="let the jobs that run there finish")
+    s.add_argument("-y", "--yes", action="store_true", help="requeue the running jobs without asking")
     s = sub.add_parser("set", help="change queued jobs: GPU, priority, memory, ...")
     s.add_argument("ids", nargs="+", metavar="ID", help=which)
     s.add_argument("--gpu", "--gpu-ids", dest="gpu_ids", metavar="LIST",
                    help="run only on these GPUs, e.g. 2 or 2,3; any: no limit")
     s.add_argument("--prio", type=int, help="higher runs first (default 0)")
-    s.add_argument("--mem", help="peak GPU memory per GPU, e.g. 20G")
+    s.add_argument("--mem", help="peak GPU memory per GPU, e.g. 20G, or auto (learned from the "
+                   "most similar earlier runs)")
     s.add_argument("--cores", type=int, help="CPU cores (0: not pinned)")
     s.add_argument("--mode", choices=("shareable", "reserved"))
     s.add_argument("--est", help="expected duration (also for running jobs)")
@@ -725,7 +786,7 @@ def parser():
     sub.add_parser("details", help="who sees other users' job details: owner (default) "
                    "or all").add_argument("who", nargs="?", choices=("owner", "all"))
     s = sub.add_parser("caps", help="per-user caps that protect the daemon (operators set)")
-    s.add_argument("--max-queued", type=int, help="jobs per user not started yet: queued, held, waiting, starting (100)")
+    s.add_argument("--max-queued", type=int, help="jobs per user not started yet: queued, held, waiting, starting (1000)")
     s.add_argument("--max-spec-mb", type=int, help="MiB of job files per user (64)")
     s.add_argument("--max-user-prio", type=int, help="highest priority without an "
                    "operator (100)")
@@ -813,6 +874,8 @@ GUIDE = (
         ("gq cancel ID ...", "stop your jobs"),
         ("gq hold ID ...", "keep queued jobs from starting (undo: gq release ID)"),
         ("gq retry ID ...", "queue a copy of finished jobs"),
+        ("gq requeue ID ...", "stop a job, or take an ended one, and queue it again: same id"),
+        ("gq free 0", "keep your jobs off GPU 0 (--wait: let them finish; --undo: open it again)"),
         ("gq set ID --gpu 2 --prio 5", "change queued jobs (also --mem, --cores, --mode, --est)"),
         ("gq move ID --first", "reorder the queue (or --last, --before ID, --after ID)"),
         ("ID can be", "14 15 · a range of your jobs, 14-18 · a name of your jobs, 'lr_*'"))),

@@ -1,5 +1,5 @@
 """Regression tests for round 5: the round-5 security review (R5-1 to
-R5-8) and the maintainer's decisions (a queue cap of 100 waiting jobs per user, one
+R5-8) and the maintainer's decisions (a queue cap, now 1000 waiting jobs per user, one
 request schema for every operation). No real GPU, no root; system mode uses
 tests/fake_systemd.py; processes are killed by explicit PID only."""
 import json
@@ -36,11 +36,15 @@ def raw(uid, op, args):
 
 # ================================================================ rule: queue cap
 
-def test_queue_cap_is_100_waiting_jobs_per_user(env):
-    held(NOBODY, 100)
+def test_queue_cap_is_1000_waiting_jobs_per_user(env):
+    held(NOBODY, 1)
+    db = store.connect()
+    cols = ",".join(r[1] for r in db.execute("PRAGMA table_info(jobs)") if r[1] != "id")
+    for _ in range(999):
+        db.execute(f"INSERT INTO jobs({cols}) SELECT {cols} FROM jobs WHERE id=1")
     with pytest.raises(ops.UserError) as e:
         held(NOBODY, 1)
-    assert str(e.value) == ("queue full: you have 100 jobs waiting (limit 100); cancel some "
+    assert str(e.value) == ("queue full: you have 1000 jobs waiting (limit 1000); cancel some "
                             "or wait")
     held(DAEMON_UID, 1)  # another user is not affected
 

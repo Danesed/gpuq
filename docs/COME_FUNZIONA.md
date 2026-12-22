@@ -122,7 +122,7 @@ gq run --after $E python summary.py
 Un piano può essere TOML (Python 3.11 o più recente, oppure `tomli`), YAML (con PyYAML) o un
 file di testo con un comando per riga;
 `gq plan --chain FILE` li esegue uno dopo l'altro. Un piano entra in coda tutto insieme o per
-niente: se ti porterebbe oltre il limite di 100 job in attesa, non entra niente e `gq plan` lo
+niente: se ti porterebbe oltre il limite di 1000 job in attesa, non entra niente e `gq plan` lo
 dice.
 
 **Uno sweep, o gli shard di una valutazione:** `{i}` è l'elemento, `{n}` quanti sono. I job
@@ -152,8 +152,18 @@ o quando nel log compare una riga: `gq run --when-log logs/status.log:^ALL_DONE$
 gq set 14 --gpu 2 --prio 5      # sulla GPU 2, e prima (anche --mem, --cores, --mode, --est)
 gq set 14 --gpu any             # di nuovo su qualsiasi GPU
 gq move 14 --first              # davanti agli altri tuoi job (o --last, --before 11, --after 11)
+gq set 14-18 --mem auto         # la memoria usata dai run precedenti simili
 gq hold 14 / gq release 14 / gq cancel 14 / gq retry 14
+gq requeue 14                   # fermalo (o prendi uno finito) e rimettilo in coda: stesso id
 ```
+
+`gq requeue` fa ripartire il job da zero con il suo id: uno script che lo aspetta, e i job messi
+`--after`, aspettano solo più a lungo. `gq retry` invece crea una copia con un id nuovo.
+
+**Lasciare una GPU a qualcuno:** `gq free 0`. I tuoi job in coda e quelli nuovi usano le altre GPU,
+anche quelli con `--gpu-ids any` o legati solo alla GPU 0. Chiede se i tuoi job che girano lì devono
+fermarsi e ripartire da zero altrove (`--yes`; `--wait` li lascia finire). `gq free 0 --undo` rimette
+tutto com'era: ciò che ogni job aveva chiesto non viene modificato. Gli altri utenti non cambiano.
 
 Ognuno accetta più job: id (`14 15`), un intervallo (`14-18`) o un nome (`'lr_*'`). Un
 intervallo o un nome indica solo job tuoi; `gq cancel` con un nome li elenca e chiede conferma
@@ -253,9 +263,11 @@ Il job B chiede 32 GB: sulla GPU 2 non ci sta. Il job C chiede 20 GB: ci sta. An
 avesse 50 GB disponibili, C va sulla GPU 2 (28 GB è il posto più stretto che basta), e la GPU 3
 resta pronta per un job più grande.
 
-Un job che aspetta memoria da più di 30 minuti impedisce ai job dietro di lui (stessa priorità)
-di passargli davanti, così i job grandi non restano fermi per sempre. I job fermati dietro di
-lui mostrano il motivo `wait: behind starving job N`. Tre regole:
+Un job che aspetta memoria da più di 30 minuti impedisce ai job dietro di lui di passargli davanti
+sulle GPU che può usare, così i job grandi non restano fermi per sempre. Sulle altre GPU i job
+continuano a partire, e anche sulle sue se sono così piccoli da non ritardarlo di sicuro: qualunque
+job in corso finisca prima, quello grande entra lo stesso. Gli altri mostrano il motivo
+`wait: behind starving job N`. Tre regole:
 
 - vale solo se il job entrerebbe una volta finiti i job di gpuq; un server (vLLM, SGLang, TGI)
   non conta mai come "in chiusura", perché non finisce da solo;
@@ -292,8 +304,9 @@ gpuq aggiunge solo:
 
 Differenze che vengono dal girare sotto uno scheduler: il job ha una sessione sua, senza
 terminale di controllo. In modalità sistema ogni job è un servizio systemd transitorio,
-`gpuq-TAG-ID-TENTATIVO.service` (TAG: un'etichetta casuale dell'installazione), nella tua
-`user-UID.slice`: lo avvia il service manager, non
+`gpuq-TAG-ID-TENTATIVO.service` (TAG: un'etichetta casuale dell'installazione), in
+`gpuq-uUID.slice`: non nella slice delle tue sessioni, così chiuderle (`loginctl kill-user`) non
+ferma i job. Lo avvia il service manager, non
 il demone, quindi non eredita il sandbox del demone, `NoNewPrivileges` o il suo limite di
 processi (`sudo` e gli altri programmi setuid funzionano come nella tua shell). In modalità
 privata il job è figlio del tuo scheduler, in una sessione sua. Il comando è capo del suo
@@ -318,6 +331,13 @@ Il primo run di un comando non ha storia. gpuq gli dà una GPU senza altri job g
 riservata tutta la memoria libera, misurandone il picco reale ogni pochi secondi. Il run
 successivo dello stesso script (stesso utente) chiede quel picco + 10 % + 512 MB, e quindi si
 impacchetta bene. La stessa storia dà anche i core e la durata.
+
+Lo stesso script con un altro modello può usare dieci volte la memoria. Perciò gpuq confronta le
+parole del comando con gli ultimi 100 run dello script, e decidono i 5 più simili. Se un'opzione con
+un nome è nuova per lo script (`--model big`) ma altri tuoi script l'hanno usata, contano anche i loro
+picchi. Su 1400 job veri ha sforato il 6-12 % (il 19-22 % quando contavano solo gli ultimi 5 run).
+`--mem auto` la chiede per nome, anche in `gq set`. Un job che supera di oltre il 2 % la memoria
+chiesta viene segnalato una volta (notifica, evento `OVER_MEMORY`, nota in `gq`), non fermato.
 
 ### Docker
 
@@ -367,8 +387,16 @@ I trigger vengono controllati con i tuoi permessi.
   chiedere esplicitamente), se il log mostra un OOM CUDA, gpuq rilancia il comando una volta
   cambiando una sola cosa: un'altra GPU se è permessa, altrimenti il 25 % di memoria riservata
   in più. Un secondo OOM è un fallimento. Usalo solo per comandi che possono girare due volte.
-  Il nuovo tentativo conta tra i tuoi 100 job in attesa: con la coda piena il job fallisce.
+  Il nuovo tentativo conta tra i tuoi 1000 job in attesa: con la coda piena il job fallisce.
 - **Qualsiasi altra uscita non zero** è un fallimento, senza nuovi tentativi.
+- **Ucciso dall'esterno.** Un job finito per un SIGTERM, SIGKILL o SIGHUP che non viene da gpuq appare
+  come `killed`, non `failed` (nel JSON: `state` FAILED con `killed` 1). Se tutti i tuoi job in corso,
+  almeno due, vengono uccisi entro 15 secondi (un riavvio, `kill -1`), gpuq li rimette in coda una
+  volta sola, con lo stesso id. Se ne muore solo qualcuno non fa niente: riparte con `gq requeue ID`.
+- **Uno script che fallisce sempre.** Dopo 3 fallimenti di fila, ognuno entro un minuto, i job in coda
+  dello stesso script vanno in hold e ricevi un avviso. Correggi, poi `gq release`. Per `sh -c` e
+  `python -c` conta il primo file `.py` o `.sh` che nominano; se non c'è, nessuna pausa. `gq wait`
+  termina per un job messo in hold così, con codice di uscita 1.
 - **Successo silenzioso.** Con `--expect FILE`, uscita 0 senza quel file è un fallimento.
 - **Cancel** ferma tutto il job e nient'altro: la sua unit systemd in modalità sistema
   (`systemctl kill`), ogni gruppo di processi della sua sessione in modalità privata. SIGTERM,
@@ -391,8 +419,10 @@ I trigger vengono controllati con i tuoi permessi.
 
 `gq gantt`, `gq top` e `gq ui` mostrano quando probabilmente partiranno i job in coda. gpuq
 rigioca le sue stesse regole (priorità, ordine, memoria, riserve, modi, core, GPU fissate,
-dipendenze) sullo stato attuale, usando la durata di ogni job: `--est`, altrimenti la mediana dei
-tuoi run dello stesso comando, altrimenti 1 ora (e la barra è segnata come stima). I job in
+dipendenze) sullo stato attuale, usando la durata di ogni job: la mediana dei tuoi 5 run
+precedenti più simili, se sono d'accordo (entro un fattore 4), altrimenti `--est`. La storia viene
+prima perché di solito si chiede molto più del necessario: su 250 job veri in cui si sapevano entrambe,
+`--est` era giusta entro un fattore 2 nel 29 % dei casi, la storia nel 79 %. Se non si sa, gpuq scrive `?`. I job in
 attesa di un trigger o in hold non si possono prevedere e sono mostrati a parte. Si simulano
 solo i primi 200 job in coda (il costo cresce col quadrato della coda); gli altri sono indicati
 "not in the forecast".
@@ -476,12 +506,12 @@ altrimenti il demone scrive un avviso all'avvio (non si rifiuta mai di partire p
 controllo) e `gq doctor` spiega perché.
 
 In modalità sistema ogni job parte come servizio systemd transitorio (`systemd-run`) nella
-`user-UID.slice` del proprietario; la modalità privata non usa systemd. `uninstall.sh` toglie
+`gpuq-uUID.slice` del proprietario; la modalità privata non usa systemd. `uninstall.sh` toglie
 sempre i file privati dei job (comandi, ambienti); `--purge` toglie anche il resto dello stato.
 
 Limiti che proteggono il demone (operatori: `gq caps`): al massimo 256 KiB di comando e
 ambiente per richiesta di invio (64 KiB per ogni altra richiesta), 4 KiB per campo di testo
-(cartella, log, nome, trigger), 64 id per lista `--after`; per utente 100 job in attesa di
+(cartella, log, nome, trigger), 64 id per lista `--after`; per utente 1000 job in attesa di
 partire (in coda, in hold, in attesa di un trigger o ancora in avvio; i job in corso non
 contano), 5000 righe, 10 000 eventi e 64 MiB di file dei job, priorità sopra 100 solo per gli
 operatori. Ogni colonna salvata ha un limite che il database stesso impone (per esempio 255

@@ -237,7 +237,9 @@ def connect():
                       ("proxy", "INTEGER NOT NULL DEFAULT 0"), ("pubname", "TEXT"),
                       ("spec_b", "INTEGER NOT NULL DEFAULT 0"),
                       ("oom_retried", "INTEGER NOT NULL DEFAULT 0"),
-                      ("retry_oom", "INTEGER NOT NULL DEFAULT 0"), ("boxes", "TEXT")):
+                      ("retry_oom", "INTEGER NOT NULL DEFAULT 0"), ("boxes", "TEXT"),
+                      ("killed", "INTEGER NOT NULL DEFAULT 0"),
+                      ("relaunched", "INTEGER NOT NULL DEFAULT 0")):
         if col not in cols:
             db.execute(f"ALTER TABLE jobs ADD COLUMN {col} {decl}")
     if "uid" not in {r[1] for r in db.execute("PRAGMA table_info(events)")}:
@@ -369,8 +371,9 @@ def trim_events(db, uid):
 def events_text(db, job=None, n=30, uid=None):
     """The last n events (of one job; or only of uid's jobs plus setting changes)."""
     if uid is not None:
-        rows = db.execute("SELECT * FROM events WHERE job=0 OR job IN (SELECT id FROM jobs "
-                          "WHERE uid=?) ORDER BY n DESC LIMIT ?", (uid, n)).fetchall()
+        rows = db.execute("SELECT * FROM events WHERE job=0 AND (kind!='FREE' OR uid=?) OR job "
+                          "IN (SELECT id FROM jobs WHERE uid=?) ORDER BY n DESC LIMIT ?",
+                          (uid, uid, n)).fetchall()
     else:
         q = "SELECT * FROM events" + (" WHERE job=?" if job else "") + " ORDER BY n DESC LIMIT ?"
         rows = db.execute(q, ((job, n) if job else (n,))).fetchall()

@@ -69,6 +69,7 @@ def forecast(db, gpus, now=None, topo=None, finished=1000):
         return "ok" if d in sim_end and sim_end[d] <= t else "wait"
 
     queue = sched.order_pending(db)
+    sched.close_gpus(queue, sched.closed_gpus(db))
     cap = int(sched.env_float("GPUQ_FORECAST_MAX", 200))
     queue, later = queue[:cap], queue[cap:]
     reasons = {}
@@ -192,7 +193,8 @@ ANSI = {RED: 31, GREEN: 32, YELLOW: 33, BLUE: 34, MAGENTA: 35, CYAN: 36}
 PALETTE = [BLUE, MAGENTA, CYAN, YELLOW, GREEN, ORANGE, RED, (171, 178, 191)]
 NOWC, INK = RED, BG
 STATE_RGB = {"running": GREEN, "starting": GREEN, "queued": CYAN, "held": YELLOW,
-             "trigger": MAGENTA, "blocked": GREY, "done": GREY, "failed": RED, "cancelled": GREY}
+             "trigger": MAGENTA, "blocked": GREY, "done": GREY, "failed": RED, "cancelled": GREY,
+             "killed": ORANGE}
 LIVE = ("running", "starting")
 SPARK = " ▁▂▃▄▅▆▇█"
 WAIT_GLYPH = {"held": "‖", "trigger": "◇"}
@@ -789,6 +791,8 @@ def job_table(g, bars, now, t0, mode, ucol, me, all_rows):
         elif st == "queued":
             tm = ("~" if kind == "estimate" else "") + dur(b["end"] - b["start"])
             endt = "~" + hm(b["end"], now)
+            if b.get("end_src") == "default":  # not known: no invented time
+                tm = endt = "?"
         elif b["start"] is None:
             tm, endt = "-", "-"
         else:

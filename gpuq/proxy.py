@@ -28,7 +28,7 @@ import sys
 import threading
 import time
 
-from . import adapters, api, store
+from . import adapters, api, sched, store
 from .ops import UserError
 
 FORWARD = ("INT", "TERM", "HUP", "QUIT", "USR1", "USR2")
@@ -280,6 +280,10 @@ def main(argv, run_kw, quiet=None):
             p.ran = p.ran or st["state"] == "RUNNING" or st["state"] in store.TERMINAL
         ok = p.copy(res["out"], 1) & p.copy(res["err"], 2)
         rc = leader_exit(st)
+        if rc is not None:
+            new = api.call("status", id=jid)
+            if new["reason"] == sched.REQUEUE_MARK or new["attempt"] != st["attempt"]:
+                rc = None  # stopped to run again (gq requeue): wait for that run
         if rc is not None:  # the command ended; what it left behind runs on
             p.copy(res["out"], 1)
             p.copy(res["err"], 2)

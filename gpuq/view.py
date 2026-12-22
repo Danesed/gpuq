@@ -16,7 +16,7 @@ from .store import clean, fmt_mem
 STATE = {"PENDING": "queued", "HELD": "held", "ADMITTED": "starting", "STARTING": "starting",
          "RUNNING": "running", "DONE": "done", "FAILED": "failed", "CANCELLED": "cancelled"}
 GLYPH = {"running": "●", "starting": "●", "queued": "◌", "held": "‖", "done": "✓",
-         "failed": "✕", "cancelled": "–"}
+         "failed": "✕", "cancelled": "–", "killed": "✕"}
 ORDER = {"running": 0, "starting": 0, "queued": 1, "held": 2}
 BAR = 16  # cells of a GPU memory bar
 ACCENT, SELBG = CYAN, (44, 49, 60)
@@ -44,6 +44,8 @@ def gb(mb):
 
 
 def state_of(r):
+    if r["state"] == "FAILED" and r.get("killed"):
+        return "killed"  # from outside gpuq: no fault of the job
     return STATE.get(r["state"], r["state"].lower())
 
 
@@ -109,6 +111,8 @@ def waits(reason):
     kind, _, what = reason.partition(": ")
     if kind == "wait" and what.startswith(("after ", "after-any ")):
         return "after #" + what.split(" ", 1)[1]
+    if kind == "wait" and what.startswith("behind starving job "):
+        return f"behind #{what.split()[-1]}, which has waited long"
     if kind == "wait":
         return "waits for " + ("a free GPU" if what in ("GPU free", "GPU") else what)
     if kind == "trigger":
@@ -124,17 +128,23 @@ def when_text(r, bar, now):
         bits.append({"unknown": "ends ?", "service": "service (no end)"}.get(kind)
                     or f"ends {'~' if kind == 'estimate' else ''}{hm(end, now)}"
                        f" (in {dur(end - now)})")
+        if r["mode"] != "reserved" and 0 < 1.02 * r["mem_mb"] < (r.get("peak_mb") or 0):
+            bits.append("over the memory it asked")
     elif st == "queued":
         if bar and bar["state"] == "queued" and bar["start"]:
             bits.append(f"starts ~{hm(bar['start'], now)}")
         if r["reason"]:
             bits.append(waits(r["reason"]))
     elif st == "held":
-        bits.append(f"held: gq release {id_text(r).split()[0]}")
+        why = r["reason"] or ""  # held by gpuq: it says why
+        bits.append((why if why.startswith("held: ") else "held")
+                    + f": gq release {id_text(r).split()[0]}")
     elif st == "done" and r.get("end_ts"):
         bits.append(f"ended {hm(r['end_ts'], now)}")
     elif st == "failed":
         bits.append((r["reason"] or "failed") + ("" if r.get("hidden") else f": gq logs {r['id']}"))
+    elif st == "killed":
+        bits.append((r["reason"] or "killed") + f": gq requeue {r['id']}")
     if r["prio"]:
         bits.append(f"prio {r['prio']}")
     return clean(" · ".join(bits))
@@ -276,7 +286,7 @@ def counts(rows):
         c[state_of(r)] = c.get(state_of(r), 0) + 1
     c["running"] = c.get("running", 0) + c.pop("starting", 0)
     return " · ".join(f"{c.get(k, 0)} {k}" for k in ("running", "queued", "held", "done", "failed",
-                                              "cancelled") if c.get(k) or k in ("running", "queued"))
+                                              "killed", "cancelled") if c.get(k) or k in ("running", "queued"))
 
 
 def gpu_lines(g, snap, mode):
@@ -304,6 +314,8 @@ def gpu_lines(g, snap, mode):
         x = g.text(ln, x, f"{c['util']:>3}%  ", S(fg=load_rgb(c["util"])) if live else dim)
         if not c["allowed"]:
             x = g.text(ln, x, "not used by gpuq  ", dim)
+        elif c["index"] in snap.get("closed", ()):
+            x = g.text(ln, x, f"closed to your jobs (gq free {c['index']} --undo)  ", dim)
         jobs = " ".join(("▣" if j in c["reserved_by"] else "") + f"#{j}" for j in c["jobs"])
         if jobs:
             x = g.text(ln, x, jobs + "  ", S(fg=STATE_RGB["running"], bold=True) if mode else PLAIN)
@@ -336,6 +348,8 @@ def gpu_tree(g, snap, mode, cap=3, hist=None):
                        S(fg=free_rgb(c["avail"], c["total"]), bold=True) if on else PLAIN)
         else:
             x = g.text(ln, x, "   not used by gpuq", dim)
+        if c["index"] in snap.get("closed", ()):
+            x = g.text(ln, x, "   closed to your jobs", dim)
         items = []
         for jid in c["jobs"]:
             j = jobs.get(jid)

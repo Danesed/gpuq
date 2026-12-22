@@ -90,10 +90,10 @@ In Docker, name the container: `docker run --rm --name NAME --gpus device=$CUDA_
 
 CMD runs without a shell. For pipes, `&&` or `>` inside the job: `gq run -q --shell 'a && b > out'`.
 
-Useful options (all optional; the defaults are learned from earlier runs of the same script):
+Useful options (all optional; the defaults are learned from the most similar earlier runs):
 
     --name NAME     a name you can find again
-    --mem 20G       peak GPU memory per GPU
+    --mem 20G       peak GPU memory per GPU (or auto: learned)
     --gpus 2        number of GPUs
     --est 3h        expected duration (for the forecast only)
     --after ID      start only after job ID succeeded (a chain)
@@ -122,13 +122,16 @@ Example of a chain:
     gq stats --json         kinds[]: memory and time asked and used, and an advice
 
 States: PENDING (queued; `reason` says what it waits for), HELD, ADMITTED, STARTING,
-RUNNING, then DONE (exit 0), FAILED (`exit_code`, `reason`) or CANCELLED.
+RUNNING, then DONE (exit 0), FAILED (`exit_code`, `reason`) or CANCELLED. `killed`: 1 with
+FAILED means that somebody killed it from outside: not an error of the job. HELD with a
+`reason` "held: ...": three runs of the script failed at once; read the log, then gq release.
 
 Wait for jobs without tokens: one command, in the background, not a chat loop.
 
     gq wait $T && echo ok   returns when the jobs ended, with one line for each. Exit code 0:
                             all succeeded; 1: not all; 124: --timeout 2h is over. Several
-                            ids or a range (14-18) are fine; --any: return at the first end
+                            ids or a range (14-18) are fine; --any: return at the first end.
+                            A job that gpuq put on hold counts as ended, not succeeded
 
 ## Change
 
@@ -136,6 +139,10 @@ Wait for jobs without tokens: one command, in the background, not a chat loop.
                             (a name also needs --yes)
     gq hold ID / gq release ID
     gq retry ID             queue a copy of a finished job; prints the new id
+    gq requeue ID           stop a running job, or take an ended one, and queue it again with the
+                            same id (it starts from zero; jobs after it wait again)
+    gq free 0               keep your jobs off GPU 0 until gq free 0 --undo (add --yes to stop
+                            and requeue those that run there, --wait to let them finish)
     gq set ID --gpu 2 --prio 5   change queued jobs (--gpu any: no limit; higher runs first)
     gq move ID --first      ahead of your other queued jobs (or --last, --before ID, --after ID)
 

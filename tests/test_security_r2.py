@@ -357,9 +357,9 @@ def test_n5_barrier_still_protects_a_job_that_can_fit(env, monkeypatch):
     monkeypatch.setenv("GPUQ_STARVE", "1")
     env.gq("gpus", "0")
     s = env.sched()
-    run = env.submit("--mem", "60G", "--cores", "0", "--", "sleep", "30")
+    run = env.submit("--mem", "50G", "--cores", "0", "--", "sleep", "30")
     env.wait_state(s, run, "RUNNING")
-    big = env.submit("--mem", "60G", "--cores", "0", "--", "true")
+    big = env.submit("--mem", "85G", "--cores", "0", "--", "true")
     db = store.connect()
     db.execute("UPDATE jobs SET submit_ts=submit_ts-100 WHERE id=?", (big,))
     db.close()
@@ -664,6 +664,7 @@ def test_n12_no_signal_while_the_leader_is_not_the_owner(env):
         other = dict(r, uid=NOBODY)        # the leader does not (yet) run as the owner
         assert sched.signal_job(other, signal.SIGTERM) is False
         assert gpu.liveness(r["pid"], r["pstart"]) == "alive"
+        assert wait_until(lambda: sched.job_leader(r), 10)  # the wrapper starts it a moment later
         assert sched.signal_job(r, signal.SIGUSR2) is True
     finally:
         sched.kill_group(r["pgid"], 2)

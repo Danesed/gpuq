@@ -234,8 +234,8 @@ def test_run_autostarts_the_agent(env, monkeypatch):
     monkeypatch.delenv("GPUQ_NO_AUTOSTART")
     j = env.submit("--mem", "1G", "--", "true")
     pid = api.agent_pid()
+    assert pid and pid > 1  # before the try: kill(-1) would end every process of the user
     try:
-        assert pid and pid > 1
         end = time.time() + 15
         while env.job(j)["state"] != "DONE" and time.time() < end:
             time.sleep(0.1)

@@ -16,6 +16,7 @@ import time
 
 import pytest
 
+import conftest
 from gpuq import api, gpu, ops, proxy, sched, store, wrap
 from test_review_r3 import empty_limits, set_row, submit
 from test_security_r2 import DAEMON_UID, ME, NOBODY, daemon, req, wait_until
@@ -24,7 +25,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def procs_with(token):
-    """PIDs of our live processes whose command line holds token."""
+    """PIDs of the live processes of this test run whose command line holds token."""
     out = []
     for name in os.listdir("/proc"):
         if not name.isdigit():
@@ -35,8 +36,7 @@ def procs_with(token):
             st = gpu.proc_stat(int(name))
         except (OSError, gpu.Unknown):
             continue
-        if token.encode() in cmd and st and st["state"] not in "ZX" \
-                and os.stat(f"/proc/{name}").st_uid == os.getuid():
+        if token.encode() in cmd and st and st["state"] not in "ZX" and conftest.ours(int(name)):
             out.append(int(name))
     return out
 
@@ -343,7 +343,7 @@ def test_r4_8_a_system_job_is_a_transient_service_not_a_child(env, tmp_path):
     uid = os.getuid()
     assert "--scope" not in argv
     tag = store.get_config(store.connect(), "unit_tag")  # round 5: per-install tag
-    assert {f"--unit=gpuq-{tag}-{jid}-0.service", f"--slice=user-{uid}.slice", "--collect",
+    assert {f"--unit=gpuq-{tag}-{jid}-0.service", f"--slice=gpuq-u{uid}.slice", "--collect",
             "--service-type=exec"} <= set(argv)
     assert any(a.startswith("StandardInput=file:") for a in argv)
     assert not [a for a in argv if a.startswith(("--uid", "--gid", "NoNewPrivileges"))]

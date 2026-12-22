@@ -179,7 +179,7 @@ what the admin did by hand before: copy the source into a root-only folder, then
   every operation.
 - **Caps that protect the daemon (R3-1, R4-1, R5-1).** One job's argv, environment,
   dependency lists and text fields take at most 256 KiB. A user may depend (`--after`) only
-  on their own jobs (R5-5; operators on any). One user may have at most `max_queued` (100)
+  on their own jobs (R5-5; operators on any). One user may have at most `max_queued` (1000)
   jobs that have not started (PENDING, also waiting for a trigger or a dependency, HELD,
   ADMITTED, STARTING; round 5; D6-5); a plan is checked as a whole, in one transaction,
   and is queued all or nothing. An OOM retry (`--retry-oom`) counts too: with a full queue
@@ -268,7 +268,7 @@ In system mode the daemon starts each job with
 
 ```
 /usr/bin/systemd-run --quiet --collect --no-ask-password --service-type=exec \
-    --unit=gpuq-TAG-ID-ATTEMPT.service --slice=user-UID.slice \
+    --unit=gpuq-TAG-ID-ATTEMPT.service --slice=gpuq-uUID.slice \
     -p StandardInput=file:/var/lib/gpuq/launch/ID.ATTEMPT.json \
     -p StandardOutput=null -p StandardError=null \
     -- /usr/bin/python3 -I /opt/gpuq/gpuq/wrap.py run --job=ID.ATTEMPT
@@ -286,9 +286,13 @@ What each property gives, with its source:
   capability bounding set, `ProtectSystem` or cgroup (R4-8). The manager does not pass its
   environment either: "Processes started by the system service manager generally do not
   inherit environment variables" (systemd.exec(5), Environment variables in spawned processes).
-- **The owner's slice.** `--slice=user-UID.slice` puts the unit in that user's slice, the one
-  `systemd-logind` uses for the user's sessions; its `TasksMax` and other limits (and an
-  admin's `user-.slice.d/` drop-in) apply to the job, not to the daemon
+- **The owner's slice.** `--slice=gpuq-uUID.slice` puts the unit in a slice for that user's jobs.
+  Until 0.2.0 it was `user-UID.slice`, the one of the login sessions: `loginctl kill-user` or
+  `terminate-user` then ended the jobs too. gpuq still recognises jobs that run there. The slice
+  has `TasksMax=33%`, like systemd's `user-.slice.d/10-defaults.conf`
+  (`gpuq-.slice.d/10-gpuq.conf`). An admin's drop-in for `user-.slice.d/` (e.g. `MemoryMax=`) does
+  **not** apply to jobs any more: put a copy in `/etc/systemd/system/gpuq-.slice.d/`. These limits
+  apply to the job, not to the daemon
   ([systemd.resource-control(5)](https://www.freedesktop.org/software/systemd/man/latest/systemd.resource-control.html), `Slice=` and
   `TasksMax=`; [systemd.slice(5)](https://www.freedesktop.org/software/systemd/man/latest/systemd.slice.html)). A slice needs no unit file: it is
   loaded with `fragment_required=false` (systemd source
@@ -324,9 +328,10 @@ What each property gives, with its source:
 - **Identity (R5-2, R5-6).** The unit name carries a random tag of this installation
   (`unit_tag`, 8 hex digits, made once), so a unit left by an earlier install, whose job ids
   start again at 1, is never taken for ours. Adoption and cancel also read `Slice` and
-  `MainPID` and require `user-<row uid>.slice` and a main process that runs as root (before
+  `MainPID` and require `gpuq-u<row uid>.slice` (or `user-<row uid>.slice`, before 0.2.1) and a main process that runs as root (before
   the drop) or as the row's uid. A GPU process belongs to a job only if its cgroup is exactly
-  `0::/user.slice/user-UID.slice/gpuq-TAG-ID-ATTEMPT.service` (or below it), with the row's
+  `0::/gpuq.slice/gpuq-uUID.slice/gpuq-TAG-ID-ATTEMPT.service` (or below it; before 0.2.1:
+  `0::/user.slice/user-UID.slice/...`), with the row's
   uid, attempt and our tag; a `systemd-run --user --unit=...` of the same name lives under
   `user@UID.service` and does not match. Private mode does not use the cgroup at all.
 - **Session keyring (R5-7).** The default `KeyringMode=private` is kept. `shared` would link
@@ -359,7 +364,7 @@ What each property gives, with its source:
 
   ```
   /usr/bin/systemd-run --wait --quiet --collect --no-ask-password --service-type=exec \
-      --unit=gpuq-TAG-KIND-UID.service --slice=user-UID.slice -p RuntimeMaxSec=10|90 \
+      --unit=gpuq-TAG-KIND-UID.service --slice=gpuq-uUID.slice -p RuntimeMaxSec=10|90 \
       -p StandardInput=file:/var/lib/gpuq/helper/KIND-UID.in \
       -p StandardOutput=truncate:/var/lib/gpuq/helper/KIND-UID.out -p StandardError=null \
       -- /usr/bin/python3 -I /opt/gpuq/gpuq/wrap.py read-exit|check|notify
@@ -701,7 +706,7 @@ per argument, the unit tag).
 
 | Finding | Fix | Test |
 |---|---|---|
-| Rule: queue cap | 100 jobs per user not started yet (operators change it); plans checked whole, all or nothing (`submit_many`) | `test_queue_cap_*`, `test_a_plan_*` |
+| Rule: queue cap | 1000 (until 0.2.0: 100) jobs per user not started yet (operators change it); plans checked whole, all or nothing (`submit_many`) | `test_queue_cap_*`, `test_a_plan_*` |
 | Rule: one request schema | `gpuq/schema.py`: types, lengths, counts, total size per op; unknown fields refused; id lists deduplicated; per-user bytes count every column | `test_unknown_fields_*`, `test_dependency_lists_*`, `test_other_ops_*`, `test_per_user_bytes_*`, `test_fuzz_every_op_*` |
 | R5-1 unbounded dependency lists | 64 ids, deduplicated, counted in the 256 KiB and in the per-user bytes | `test_r5_1_*` (the 300 000-item PoC) |
 | R5-2 spoofable cgroup match | exact path under `user-UID.slice`, uid, attempt and install tag checked against the row; no cgroup match in private mode | `test_r5_2_*` |

@@ -43,7 +43,8 @@ def test_the_package_has_the_files_of_install_sh(tmp_path):
     installed = {s[-1] + os.path.basename(s[-2]) if s[-1].endswith("/") else s[-1] for s in steps}
     code = {f for f in installed if f.startswith("/opt/")}
     assert len(code) > 20 and {f for f in files if f.startswith("/opt/")} == code | {"/opt/gpuq/VERSION"}
-    assert {"/usr/bin/gq", "/usr/bin/gpuq", "/usr/lib/systemd/system/gpuq.service"} <= files
+    assert {"/usr/bin/gq", "/usr/bin/gpuq", "/usr/lib/systemd/system/gpuq.service",
+            "/usr/lib/systemd/system/gpuq-.slice.d/10-gpuq.conf"} <= files
     subprocess.run(["dpkg-deb", "-R", deb, str(tmp_path / "x")], check=True)
     for name in ("preinst", "postinst", "prerm", "postrm"):
         subprocess.run(["sh", "-n", str(tmp_path / "x" / "DEBIAN" / name)], check=True)

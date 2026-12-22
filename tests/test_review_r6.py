@@ -64,7 +64,7 @@ def test_r6_1_the_notify_hook_runs_in_a_user_unit_and_dies_with_it(env, tmp_path
                 and any(a.endswith(f"-notify-{ME}.service") for a in c["argv"])]
         assert runs, "the notify helper did not run as a transient unit"
         argv = runs[0]
-        assert f"--slice=user-{ME}.slice" in argv and "RuntimeMaxSec=90" in argv
+        assert f"--slice=gpuq-u{ME}.slice" in argv and "RuntimeMaxSec=90" in argv
         assert f"--unit=gpuq-{s.tag}-notify-{ME}.service" in argv  # one per user
     finally:
         kill_all("1234.61")
@@ -185,12 +185,12 @@ def test_r6_2_learning_runs_before_the_write_lock(env, monkeypatch):
     """PoC: learn() ran inside submit_many's BEGIN IMMEDIATE, so one plan
     held the write lock for 45 s."""
     inside = []
-    real = ops.learn
+    real = ops.past.learn
 
-    def spy(db, key, uid):
+    def spy(db, *a):
         inside.append(db.in_transaction)
-        return real(db, key, uid)
-    monkeypatch.setattr(ops, "learn", spy)
+        return real(db, *a)
+    monkeypatch.setattr(ops.past, "learn", spy)
     req(NOBODY, "submit_many", jobs=[dict(cmd=["true"], cwd="/tmp", mem="1G", cores=0,
                                           hold=True)] * 3, env={})
     assert inside and not any(inside), inside

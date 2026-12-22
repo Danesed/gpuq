@@ -39,8 +39,8 @@ PKG_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # The only operations a client may call, with their allowed argument names
 # (types, sizes and counts: gpuq/schema.py).
 OPS = {op: set(spec) for op, (spec, _) in schema.OPS.items()}
-CHANGES = {"submit", "submit_many", "set_job", "move", "hold", "cancel", "retry", "set_config",
-           "signal"}
+CHANGES = {"submit", "submit_many", "set_job", "move", "hold", "cancel", "retry", "requeue",
+           "free", "set_config", "signal"}
 
 
 def socket_path():
@@ -381,17 +381,23 @@ def agent_lock_path():
 
 
 def agent_pid():
-    """PID of this user's private scheduler, or None."""
+    """PID of this user's private scheduler, or None. Never a number like -1:
+    os.kill(-1, ...) reaches every process of the user."""
     fd = os.open(agent_lock_path(), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "r+") as f:
-        try:
-            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            f.seek(0)
-            txt = f.read().strip()
-            return int(txt) if txt.isdigit() else -1
-        fcntl.flock(f, fcntl.LOCK_UN)
-    return None
+        for _ in range(100):
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                f.seek(0)
+                txt = f.read().strip()
+                if txt.isdigit() and int(txt) > 1:
+                    return int(txt)
+                time.sleep(0.02)  # it has just taken the lock: it writes its pid now
+                continue
+            fcntl.flock(f, fcntl.LOCK_UN)
+            return None
+    raise ops.UserError(f"a scheduler holds {agent_lock_path()} but its pid is not there")
 
 
 def ensure_agent(quiet=False):

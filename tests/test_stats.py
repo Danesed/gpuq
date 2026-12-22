@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from gpuq import ops, stats
+from gpuq import past, stats
 
 H = 3600.0
 NOW = 1000 * H
@@ -52,7 +52,7 @@ def test_the_advice_is_what_learning_would_ask(env):
     db.execute("INSERT INTO jobs(uid, user, name, key, cmd, cwd, mem_mb, ngpus, prio, seq, state, after_ok,"
                " after_any, log, submit_ts, start_ts, end_ts, peak_mb) VALUES (1,'u','n','k','[]','/',"
                "1,1,0,1,'DONE','[]','[]','',1,1,2,20480)")
-    learned = ops.learn(db, "k", 1)["mem_mb"]
+    learned = past.learn(db, 1, "k", [])["mem_mb"]
     db.close()
     advised = int(stats.better_mem(20480)[:-1]) * 1024
     assert learned <= advised < learned + 1024

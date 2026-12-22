@@ -3,6 +3,7 @@
 The same policy code (Pool, ready, choose) runs in the daemon and in the
 forecast of `gq gantt`, so the forecast follows the real rules.
 """
+import collections
 import errno
 import fcntl
 import json
@@ -12,12 +13,11 @@ import pwd
 import re
 import select
 import signal
-import statistics
 import subprocess
 import sys
 import time
 
-from . import gpu, limits, osread, store
+from . import gpu, limits, osread, past, store
 from .store import ints
 
 WRAP = os.path.join(os.path.dirname(os.path.abspath(__file__)), "wrap.py")
@@ -173,7 +173,7 @@ def unit_state(unit):
 
 def unit_lookup(unit, uid):
     """What the service manager knows of a job's unit, for the owner uid:
-    ("running", pid): it runs, in user-UID.slice, its main process runs as
+    ("running", pid): it runs, in its owner's slice, its main process runs as
         root (before the drop) or as uid (R5-6);
     ("gone", 0): not loaded (--collect unloads it when it ends), or loaded
         and ended: it will never run (again);
@@ -195,7 +195,7 @@ def unit_verdict(kv, uid):
         return "gone", 0
     if load != "loaded" or not pid:
         return "unknown", 0
-    if kv.get("Slice") != f"user-{int(uid)}.slice":
+    if kv.get("Slice") not in [name for name, _ in gpu.slices_of(uid)]:
         return "foreign", pid
     uids = proc_uids(pid)
     if uids is None:  # the process ended meanwhile, or cannot be read: ask again
@@ -403,6 +403,7 @@ class Pool:
         self.free_cpus = set(cpu_pool)
         self.forever = set()                       # GPUs with a running service
         self.near = {g: nodes.get(numa[g], set()) for g in gpus if g in numa}
+        self.held = {g: {} for g in gpus}          # {our job there: MiB back when it ends}
 
     def fit(self, j, allowed):
         """Return (gpus, cpus) for job j, or a reason string."""
@@ -441,6 +442,18 @@ class Pool:
             cand = [g for g in cand if g not in self.forever]  # a server never ends
         return sum(1 for g in cand if self.drained[g] >= mem) >= n
 
+    def room(self, j, g):
+        """MiB that other jobs may take on GPU g without delaying job j, which
+        waits for it, in whatever order the jobs there end: for each set of
+        them whose end lets j start, what is left then."""
+        held = self.held[g].values()
+        if j["mode"] == "reserved" or learning(j) or len(held) > 12:
+            return 0
+        free = {self.avail[g]}
+        for mb in held:
+            free |= {f + mb for f in free}
+        return min((f - j["mem_mb"] for f in free if f >= j["mem_mb"]), default=0)
+
     def pick_cpus(self, j, gpus):
         n = j["cores"]
         if n <= 0:
@@ -456,6 +469,8 @@ class Pool:
     def take(self, j, gpus, cpus, held=None):
         for g in gpus:
             self.avail[g] -= j["mem_mb"] if held is None else held
+            if held is None and not j.get("service"):
+                self.held[g][j["id"]] = j["mem_mb"]
             self.count[g] += 1
             if j["mode"] == "reserved":
                 self.reserved.add(g)
@@ -464,6 +479,7 @@ class Pool:
     def give(self, j, gpus, cpus, held, cpu_pool):
         for g in gpus:
             self.avail[g] += held
+            self.held[g].pop(j["id"], None)
             self.count[g] -= 1
             if j["mode"] == "reserved":
                 self.reserved.discard(g)
@@ -505,17 +521,29 @@ def choose(order, pool, allowed, dep, now, released=None, barriers=None):
     hold_max = env_float("GPUQ_BARRIER_MAX", 4 * 3600)
     cooldown = env_float("GPUQ_BARRIER_COOLDOWN", 86400)
     picks, reasons = [], {}
-    for k, j in enumerate(order):
+    big, kept = None, {}  # the first starving job; {GPU kept for one: MiB that others may take}
+    for j in order:
         r = ready(j, dep)
         if r is not True:
             reasons[j["id"]] = r
             continue
-        got = pool.fit(j, allowed)
-        if isinstance(got, str):
-            reasons[j["id"]] = got
-            # Anti-starvation: a job that waited too long stops backfill behind it,
-            # but only if the end of our own jobs (servers excluded: they never
-            # end) would let it start, and for at most GPUQ_BARRIER_MAX seconds.
+        may = {g for g in allowed if not j["gpu_ids"] or g in ints(j["gpu_ids"])}
+        alone = j["mode"] == "reserved" or learning(j)
+        got = pool.fit(j, [g for g in allowed if g not in kept or
+                           not alone and j["mem_mb"] <= kept[g]])
+        behind = big and (may & set(kept) if isinstance(got, str) else  # it keeps its cores too
+                          len(pool.free_cpus - set(got[1])) < big["cores"])
+        if behind or isinstance(got, str):
+            if behind:
+                got = pool.fit(j, allowed)  # what it would wait for without the starving job
+                got = got if isinstance(got, str) else "wait: GPU"
+            if got.startswith("never fits") and j.get("closed"):
+                got = f"wait: GPU {j['closed']} closed (gq free --undo)"
+            reasons[j["id"]] = f"wait: behind starving job {big['id']}" if behind else got
+            # Anti-starvation: a job that waited too long stops backfill behind it
+            # on the GPUs it may use, but only if the end of our own jobs (servers
+            # excluded: they never end) would let it start, and for at most
+            # GPUQ_BARRIER_MAX seconds.
             if (got.startswith("wait: GPU") and now - j["submit_ts"] > starve
                     and pool.fits_when_drained(j, allowed)):
                 ident = (j["uid"], "")  # one barrier cycle per user (R5-4)
@@ -528,13 +556,15 @@ def choose(order, pool, allowed, dep, now, released=None, barriers=None):
                     if released is not None:
                         released.append(j["id"])
                     continue
-                for later in order[k + 1:]:
-                    reasons.setdefault(later["id"], f"wait: behind starving job {j['id']}")
-                break
+                big = big or j
+                for g in may - set(ints(j["avoid"])):
+                    kept[g] = min(pool.room(j, g), kept.get(g, 1 << 40))
             continue
         if learning(j):
             j["mem_mb"] = max(0, min(pool.avail[g] for g in got[0]))
         pool.take(j, *got)
+        for g in set(got[0]) & set(kept):
+            kept[g] -= j["mem_mb"]
         picks.append((j, *got))
     return picks, reasons
 
@@ -544,6 +574,26 @@ def choose(order, pool, allowed, dep, now, released=None, barriers=None):
 def allowed_gpus(db, gpus):
     spec = store.get_config(db, "gpus", "all")
     return sorted(gpus) if spec == "all" else [g for g in ints(spec) if g in gpus]
+
+
+def closed_gpus(db):
+    """{uid: GPUs that this user closed to their own jobs} (gq free)."""
+    return {int(k[5:]): set(ints(v)) for k, v in db.execute(
+        "SELECT key, value FROM config WHERE key LIKE 'free:%'") if v}
+
+
+def close_gpus(jobs, closed):
+    """Keep queued rows off the GPUs their user closed. A job that asked only
+    for closed GPUs may use any other one meanwhile. The database keeps what
+    was asked: opening the GPU again undoes it."""
+    for j in jobs:
+        shut = closed.get(j["uid"])
+        if shut:
+            pins = set(ints(j["gpu_ids"]))
+            if pins and len(pins - shut) < j["ngpus"]:
+                j["gpu_ids"] = None
+            j["avoid"] = ",".join(map(str, sorted(set(ints(j["avoid"])) | shut)))
+            j["closed"] = ",".join(map(str, sorted(shut)))
 
 
 def parse_headroom(spec, gpus=()):
@@ -622,6 +672,7 @@ def live_pool(db, gpus, busy=frozenset(), topo=None):
                     pool.forever.add(g)  # a server never ends: never "drains"
                 else:
                     pool.drained[g] += used
+                    pool.held[g][j["id"]] = max(j["mem_mb"], used)
                 pool.take(j, [g], set(), held=max(0, j["mem_mb"] - used))
             pool.free_cpus -= store.parse_cpus(j["cpus"] or "")
         except Exception as e:  # noqa: BLE001
@@ -740,13 +791,17 @@ def trim_rows(db, uid, n):
     return len(rows)
 
 
+FAILS, FAST_S = 3, 60  # so many failures in a row, each within so many seconds: hold the rest
+KILLED_S, TOGETHER_S, SETTLE_S = 1800, 15, 5  # see Scheduler.relaunch
+
 SERVICE_S = 10 * 365 * 86400  # "no end" for the forecast of a server
 
 
 def duration(db, j, src=False):
     """Return (seconds, is_estimate) for a job. With src=True, also where the
-    number comes from: "service", "given" (--est), "history" (the median of
-    past runs) or "default" (GPUQ_DEFAULT_EST: nothing is known)."""
+    number comes from: "service", "history" (similar past runs, which agree),
+    "given" (--est; people ask for far more than a job takes, so history comes
+    first) or "default" (not known: only a number for the forecast)."""
     d, where = _duration(db, j)
     est = where in ("history", "default")
     return (d, est, where) if src else (d, est)
@@ -755,20 +810,16 @@ def duration(db, j, src=False):
 def _duration(db, j):
     if j.get("service"):
         return SERVICE_S, "service"  # a server runs until it is stopped
+    cmd = j["cmd"] if "cmd" in j else db.execute(  # the rows of order_pending are light
+        "SELECT cmd FROM jobs WHERE id=?", (j["id"],)).fetchone()[0]
+    took, sure = past.time_of(db, j["uid"], j["key"], cmd) or (None, False)
+    ran = time.time() - j["start_ts"] if j.get("start_ts") else 0
+    if sure and not (j["est_s"] and took < ran < j["est_s"]):  # it already takes longer
+        return took, "history"
     if j["est_s"]:
         return j["est_s"], "given"
-    # Only this user's own runs (like the memory and core learning).
-    past = [r[0] - r[1] for r in db.execute(
-        "SELECT end_ts, start_ts FROM jobs WHERE state='DONE' AND key=? AND uid=? AND "
-        "service=0 AND start_ts IS NOT NULL ORDER BY id DESC LIMIT 5", (j["key"], j["uid"]))]
-    if not past:
-        prefix = re.split(r"[-_.:/ \d]", j["name"])[0] or j["name"]
-        past = [r[0] - r[1] for r in db.execute(
-            "SELECT end_ts, start_ts FROM jobs WHERE state='DONE' AND name LIKE ? AND uid=? "
-            "AND service=0 AND start_ts IS NOT NULL ORDER BY id DESC LIMIT 5",
-            (prefix + "%", j["uid"]))]
-    if past:
-        return statistics.median(past), "history"
+    if took:
+        return took, "default"
     return env_float("GPUQ_DEFAULT_EST", 3600), "default"
 
 
@@ -957,7 +1008,7 @@ def kill_unit(unit, grace=10.0, uid=None):
     """Stop every process of a job's systemd unit (its whole cgroup, also
     processes that left the session): SIGTERM, then SIGKILL after grace.
     systemctl kill --kill-whom defaults to all. uid: the job's owner; the
-    unit must then be in user-UID.slice with a main process of root or uid
+    unit must then be in uid's slice with a main process of root or uid
     (R5-6). True if the unit took the signal. It waits on the main process's
     pidfd (no systemctl call per poll, R5-8)."""
     pid = 0
@@ -1018,13 +1069,45 @@ def stop_job(j, grace, system, tag=None):
     return True
 
 
-def cancel(db, jid, grace=10.0, system=None, by=None, by_uid=None):
+def back_to_queue(db, jid, frm, reason, **new):
+    """The same job, queued again: same id and place, next attempt number (a
+    new exit file name). Jobs that failed only because this one did wait for
+    it again. True if the row was in state frm."""
+    sets = "".join(f", {k}=?" for k in new)
+    if not db.execute(
+            "UPDATE jobs SET state='PENDING', attempt=attempt+1, submit_ts=?, reason=?, "
+            "gpus=NULL, cpus=NULL, pid=NULL, pgid=NULL, pstart=NULL, exitf=NULL, boxes=NULL, "
+            "admit_ts=NULL, start_ts=NULL, end_ts=NULL, exit_code=NULL, peak_mb=NULL, cpu_s=NULL, "
+            # a first run got all the memory of its GPU: it is measured again
+            f"killed=0, mem_mb=CASE WHEN learn THEN 0 ELSE mem_mb END{sets} WHERE id=? AND state=?",
+            (time.time(), reason, *new.values(), jid, frm)).rowcount:
+        return False
+    store.event(db, "REQUEUE", jid, was=frm, why=reason.replace(" ", "_"))
+    todo, failed = [jid], collections.defaultdict(list)
+    for k, why in db.execute("SELECT id, reason FROM jobs WHERE state='FAILED' AND start_ts IS NULL "
+                             "AND reason LIKE 'dependency%' AND uid=(SELECT uid FROM jobs WHERE "
+                             "id=?)", (jid,)).fetchall():
+        failed[why].append(k)
+    while todo:
+        d = todo.pop()
+        for k in failed.pop(f"dependency {d} failed", ()):
+            if db.execute("UPDATE jobs SET state='PENDING', end_ts=NULL, submit_ts=?, reason=? "
+                          "WHERE id=? AND state='FAILED'",
+                          (time.time(), f"wait: after {d}", k)).rowcount:
+                store.event(db, "REQUEUE", k, was="FAILED", why=f"after_{d}")
+                todo.append(k)
+    return True
+
+
+def cancel(db, jid, grace=10.0, system=None, by=None, by_uid=None, again=False):
     """Cancel a job. A running job is marked CANCELLED only after SIGTERM
     reached it (its systemd unit in system mode, else every process group
     of its session); if that cannot be done (its processes cannot be seen,
     e.g. /proc with hidepid, or its wrapper still runs as root), return
     "NOT_SENT" and change nothing. by, by_uid: who asked (the event log
-    names them, R6-4)."""
+    names them, R6-4). again: a running job is stopped the same way, but goes
+    back to the queue (finish() does it, when its last process has ended)."""
+    mark = REQUEUE_MARK if again else CANCEL_MARK
     system = store.system_mode() if system is None else system
     j = db.execute("SELECT * FROM jobs WHERE id=?", (jid,)).fetchone()
     if j["state"] in store.TERMINAL:
@@ -1043,18 +1126,18 @@ def cancel(db, jid, grace=10.0, system=None, by=None, by_uid=None):
         # failure the mark goes and the job runs on as before.
         # Only the cancel that wrote the mark removes it (D9-3): a second
         # cancel meanwhile sends its stop too, but never restores the row.
-        before = None if j["reason"] == CANCEL_MARK else j["reason"]
+        before = None if j["reason"] in MARKS else j["reason"]
         mine = db.execute("UPDATE jobs SET reason=? WHERE id=? AND state='RUNNING' "
-                          "AND reason IS NOT ?", (CANCEL_MARK, jid, CANCEL_MARK)).rowcount
+                          "AND reason IS NOT ?", (mark, jid, mark)).rowcount
         if not mine:
             now = db.execute("SELECT state, reason FROM jobs WHERE id=?", (jid,)).fetchone()
-            if now["state"] != "RUNNING" or now["reason"] != CANCEL_MARK:
-                return cancel(db, jid, grace, system, by, by_uid)  # it changed meanwhile
+            if now["state"] != "RUNNING" or now["reason"] != mark:
+                return cancel(db, jid, grace, system, by, by_uid, again)  # it changed meanwhile
 
         def restore():
             if mine:
                 db.execute("UPDATE jobs SET reason=? WHERE id=? AND state='RUNNING' "
-                           "AND reason=?", (before, jid, CANCEL_MARK))
+                           "AND reason=?", (before, jid, mark))
         try:
             sent = stop_job(j, grace, system, tag)
         except BaseException as e:  # also Ctrl-C of a private-mode gq cancel (R9-3)
@@ -1066,8 +1149,12 @@ def cancel(db, jid, grace=10.0, system=None, by=None, by_uid=None):
         if not sent:
             restore()
             return "NOT_SENT"
+    if again:
+        return "RUNNING" if not nothing else \
+            "PENDING" if back_to_queue(db, jid, "RUNNING", "requeued") else "NOT_SENT"
     cur = db.execute("UPDATE jobs SET state='CANCELLED', end_ts=?, reason='cancelled' "
-                     "WHERE id=? AND state=?", (time.time(), jid, j["state"]))
+                     "WHERE id=? AND state=? AND attempt=?",
+                     (time.time(), jid, j["state"], j["attempt"]))
     if not cur.rowcount:  # its state changed meanwhile: answer the new one
         if j["state"] != "RUNNING":
             return cancel(db, jid, grace, system, by, by_uid)
@@ -1079,6 +1166,17 @@ def cancel(db, jid, grace=10.0, system=None, by=None, by_uid=None):
 
 
 CANCEL_MARK = "cancel requested"  # reason of a RUNNING row while its stop is sent
+REQUEUE_MARK = "requeue requested"  # the same, and then it goes back to the queue
+SIGNAL_MARK = "you sent it a signal"  # by gq or the gpuq prefix: it is not killed from outside
+MARKS = (CANCEL_MARK, REQUEUE_MARK)
+
+# How a job ends that somebody else killed (kill, a logout, a reboot, the
+# kernel out of host memory), as a direct child or through a shell (128 + n).
+KILLS = {1: "SIGHUP", 9: "SIGKILL: maybe the host was out of memory", 15: "SIGTERM"}
+
+
+def killed_by(rc):
+    return KILLS.get(-rc if rc < 0 else rc - 128)
 
 
 def no_process(j, system, tag):
@@ -1237,6 +1335,9 @@ class Scheduler:
         os.set_blocking(self.wake_r, False)
         os.set_blocking(self.wake_w, False)
         self.topo = topology()
+        self.killed = {r[0] for r in self.db.execute(  # users with jobs killed from outside
+            "SELECT DISTINCT uid FROM jobs WHERE end_ts > ? AND killed=1 AND relaunched=0",
+            (time.time() - KILLED_S,))}
         self.reconcile()
         for j in self.mine("state='RUNNING'"):
             live = gpu.liveness(j["pid"], j["pstart"])
@@ -1244,12 +1345,12 @@ class Scheduler:
                 self.watch(j)
                 store.event(self.db, "ADOPT", j["id"], pid=j["pid"], gpus=j["gpus"],
                             cpus=j["cpus"])
-            if j["reason"] == CANCEL_MARK and live != "dead":
+            if j["reason"] in MARKS and live != "dead":
                 # The process that cancelled died before its stop was sent (R9-3):
                 # the job runs on, so the cancel did not happen. A wrapper that is
                 # certainly dead keeps the mark (the stop may have ended it).
                 self.db.execute("UPDATE jobs SET reason=NULL WHERE id=? AND state='RUNNING' "
-                                "AND reason=?", (j["id"], CANCEL_MARK))
+                                "AND reason=?", (j["id"], j["reason"]))
                 print(f"[gpuq] job {j['id']}: an unfinished cancel was dropped (the job "
                       "still runs); cancel it again if you want", file=sys.stderr, flush=True)
 
@@ -1545,6 +1646,8 @@ class Scheduler:
         self.phase("recover", self.recover)
         self.phase("collect", self.collect)
         self.phase("reap", self.reap)
+        if self.killed:
+            self.phase("relaunch", self.relaunch)
         self.phase("triggers", self.check_triggers)
         self.phase("admit", self.admit)
         for j in self.phase("launch", self.mine, "state='ADMITTED'") or []:
@@ -1563,8 +1666,12 @@ class Scheduler:
         busy = busy_cpus(self.prev_stat, cur)
         self.prev_stat = cur
         mono = time.monotonic()
+        # A requeued job waits until nothing of its last attempt is under way: a
+        # start that is not collected yet, or an exit file that is being read.
+        old = {*self.launching, *self.launch_done, *self.recovering, *(
+            jid for h in self.helpers.values() if h["what"] == "read-exit" for jid in h["ctx"])}
         pending = [j for j in order_pending(db)
-                   if self.backoff.get(j["id"], (0, 0))[1] <= mono]
+                   if self.backoff.get(j["id"], (0, 0))[1] <= mono and j["id"] not in old]
         if not pending:
             return
         gpus = self.gpus_now()
@@ -1572,6 +1679,7 @@ class Scheduler:
         released, barriers = [], load_barriers(db)
         before = dict(barriers)
         asked = {j["id"]: (j["gpu_ids"], j["mode"], j["mem_mb"], j["cores"]) for j in pending}
+        close_gpus(pending, closed_gpus(db))
         picks, reasons = choose(pending, pool, allowed_gpus(db, gpus), live_dep(db), now,
                                 released, barriers)
         for (uid, key), t in barriers.items():
@@ -1629,7 +1737,7 @@ class Scheduler:
     def start_helper_unit(self, key, what, uid, data, ctx):
         """System mode: nothing of a user runs in gpuq.service (R6-1). A helper
         (read-exit, check, notify: it runs as the user, and notify runs the
-        user's own command) is a transient service in user-UID.slice, started
+        user's own command) is a transient service in gpuq-uUID.slice, started
         by the service manager like a job: the user's slice limits and
         limits.conf apply, it is killed as a whole cgroup when it ends or
         after RuntimeMaxSec (its deadline), and its fixed name
@@ -1658,7 +1766,7 @@ class Scheduler:
         deadline = HELPER_DEADLINE[what]
         unit = f"gpuq-{self.tag}-{key[0]}-{int(uid)}.service"
         argv = [systemd_run(), "--wait", "--quiet", "--collect", "--no-ask-password",
-                "--service-type=exec", f"--unit={unit}", f"--slice=user-{int(uid)}.slice",
+                "--service-type=exec", f"--unit={unit}", f"--slice={gpu.slice_of(uid)}",
                 "-p", f"RuntimeMaxSec={int(deadline)}", "-p", f"StandardInput=file:{inp}",
                 "-p", f"StandardOutput=truncate:{outp}", "-p", "StandardError=null", "--",
                 sys.executable, "-I", WRAP, what]
@@ -1881,7 +1989,7 @@ class Scheduler:
 
     def launch_unit(self, j, data):
         """System mode: the job runs as its own transient systemd service in
-        the owner's slice (user-UID.slice), forked by the service manager, not
+        the owner's slice (gpuq-uUID.slice), forked by the service manager, not
         by this daemon. So it inherits nothing of gpuq.service (its sandbox,
         NoNewPrivileges, capability bounding set, cgroup and task budget), and
         `systemctl kill` reaches every process of its cgroup. The wrapper runs
@@ -1908,7 +2016,7 @@ class Scheduler:
             with os.fdopen(fd, "wb") as f:
                 f.write(data)
             argv = [systemd_run(), "--quiet", "--collect", "--no-ask-password",
-                    "--service-type=exec", f"--unit={unit}", f"--slice=user-{int(j['uid'])}.slice",
+                    "--service-type=exec", f"--unit={unit}", f"--slice={gpu.slice_of(j['uid'])}",
                     "-p", f"StandardInput=file:{path}", "-p", "StandardOutput=null",
                     "-p", "StandardError=null", "--",
                     sys.executable, "-I", WRAP, "run", f"--job={jid}.{attempt}"]
@@ -2152,6 +2260,12 @@ class Scheduler:
             peak = max(per.get(j["id"], {}).values(), default=0)
             used = unit_cpu.get(j["id"])
             used = cpu.get(j["pid"], 0) if used is None else used
+            top = 1.02 * j["mem_mb"]
+            if j["mode"] == "shareable" and 0 < top < peak and (j["peak_mb"] or 0) <= top:
+                store.event(self.db, "OVER_MEMORY", j["id"], asked=store.fmt_mem(j["mem_mb"]),
+                            uses=store.fmt_mem(peak))
+                self.notify(j, "OVER_MEMORY", f"it uses {store.fmt_mem(peak)} of GPU memory and "
+                            f"asked for {store.fmt_mem(j['mem_mb'])}: its neighbours may fail")
             self.safe(j, "measure", self.db.execute,
                       "UPDATE jobs SET peak_mb=MAX(COALESCE(peak_mb,0),?), "
                       "cpu_s=MAX(COALESCE(cpu_s,0),?) WHERE id=?",
@@ -2231,25 +2345,36 @@ class Scheduler:
         db, now = self.db, time.time()
         res = res if isinstance(res, dict) else {}
         rc = res.get("rc") if type(res.get("rc")) is int else None
+        mark = db.execute("SELECT reason FROM jobs WHERE id=?", (j["id"],)).fetchone()
+        mark = mark and mark[0]
+        if mark == REQUEUE_MARK:
+            back_to_queue(db, j["id"], "RUNNING", "requeued")
+            return
 
-        def end(state, reason):
+        def end(state, reason, killed=0):
             # A row marked by cancel (its stop was being sent) ends CANCELLED:
             # cancel() records that event (R8-3).
             reason = None if reason is None else store.clip(reason, 1024)
             if db.execute("UPDATE jobs SET state=CASE WHEN reason=? THEN 'CANCELLED' ELSE ? "
-                          "END, end_ts=?, exit_code=?, reason=CASE WHEN reason=? THEN "
+                          "END, end_ts=?, exit_code=?, killed=?, reason=CASE WHEN reason=? THEN "
                           "'cancelled' ELSE ? END WHERE id=? AND state='RUNNING'",
-                          (CANCEL_MARK, state, now, rc, CANCEL_MARK, reason, j["id"])).rowcount:
+                          (CANCEL_MARK, state, now, rc, killed, CANCEL_MARK, reason,
+                           j["id"])).rowcount:
                 got = db.execute("SELECT state FROM jobs WHERE id=?", (j["id"],)).fetchone()[0]
                 if got == state:
                     store.event(db, "END" if state == "DONE" else "FAIL", j["id"], rc=rc,
                                 reason=(reason or "ok").replace(" ", "_"))
                 self.notify(j, got, reason if got == state else "cancelled")
+                if got == "FAILED" and killed:
+                    self.killed.add(j["uid"])
+                elif got == "FAILED":
+                    self.pause(j)
 
         if rc is None:
             err = res.get("error")
-            return end("FAILED", err if isinstance(err, str) and err else
-                       "process ended without an exit record")
+            if isinstance(err, str) and err:
+                return end("FAILED", err)
+            return end("FAILED", "process ended without an exit record", 1)
         if rc == 0:
             if res.get("expect_ok") is not True:
                 return end("FAILED", "exit 0 but expected output missing")
@@ -2274,7 +2399,64 @@ class Scheduler:
                 db.execute("ROLLBACK")
                 raise
             return
+        if killed_by(rc) and not res.get("oom") and mark != SIGNAL_MARK:
+            return end("FAILED", f"killed from outside ({killed_by(rc)})", 1)
         return end("FAILED", f"exit {rc}" + (" (OOM after retry)" if res.get("oom") else ""))
+
+    def pause(self, j):
+        """A script that failed FAILS times in a row, each time within FAST_S,
+        would fail for the rest of the queue too: hold its queued jobs."""
+        inline = " -c" in (j["key"] or "")  # sh -c '...': the script in it counts
+        script = past.script(j["cmd"]) if inline else None
+        if not j["key"] or inline and not script:
+            return
+
+        def same(rows):
+            return [r for r in rows if not inline or past.script(r["cmd"]) == script]
+        last = same(self.db.execute(
+            "SELECT cmd, state, killed, end_ts - start_ts AS took FROM jobs WHERE uid=? AND key=? AND "
+            "state IN ('DONE','FAILED') AND start_ts IS NOT NULL ORDER BY end_ts DESC LIMIT ?",
+            (j["uid"], j["key"], 50 if inline else FAILS)))[:FAILS]
+        if len(last) < FAILS or not all(
+                r["state"] == "FAILED" and not r["killed"] and r["took"] < FAST_S for r in last):
+            return
+        why = f"held: {FAILS} runs of this script failed at once (last: gq logs {j['id']})"
+        ids = [r["id"] for r in same(self.db.execute(
+            "SELECT id, cmd FROM jobs WHERE state='PENDING' AND uid=? AND key=?",
+            (j["uid"], j["key"])))]
+        for jid in ids:
+            self.db.execute("UPDATE jobs SET state='HELD', reason=? WHERE id=? AND state='PENDING'",
+                            (why, jid))
+            store.event(self.db, "HELD", jid, why=f"{FAILS}_fast_failures", last=j["id"])
+        if ids:
+            self.notify(j, "HELD", f"{len(ids)} queued jobs are on hold: {FAILS} runs of "
+                        f"{script or j['key']} failed at once. Look at gq logs {j['id']}, then gq release")
+
+    def relaunch(self):
+        """Jobs killed from outside together with every other running job of
+        their user (a logout, a reboot, kill -1): nobody chose that, so they go
+        back to the queue, once. One job killed alone, or some of several, may
+        be what the user wanted: it only says so."""
+        db, now = self.db, time.time()
+        for uid in list(self.killed):
+            rows = db.execute("SELECT id, start_ts, end_ts, proxy, relaunched FROM jobs WHERE "
+                              "end_ts > ? AND uid=? AND state='FAILED' AND killed=1 ORDER BY end_ts",
+                              (now - KILLED_S, uid)).fetchall()
+            rows = [r for r in rows if r["end_ts"] > rows[-1]["end_ts"] - TOGETHER_S]
+            if rows and now - rows[-1]["end_ts"] < SETTLE_S:
+                continue  # others may be ending now
+            self.killed.discard(uid)
+            if len(rows) < 2 or db.execute(
+                    # one that lived on, also if it has ended since; a gpuq CMD ends by the
+                    # signal that its client passes on: that says nothing
+                    "SELECT 1 FROM jobs WHERE uid=? AND start_ts < ? AND (state='RUNNING' OR "
+                    "end_ts > ? AND NOT killed AND NOT proxy)",
+                    (uid, rows[0]["end_ts"], rows[0]["end_ts"])).fetchone():
+                continue
+            for r in rows:
+                if not r["proxy"] and not r["relaunched"]:  # a gpuq CMD: its client saw the end
+                    back_to_queue(db, r["id"], "FAILED", "requeued: killed from outside with all "
+                                  "your running jobs", relaunched=1)
 
     def retry(self, j):
         """Retry once and change exactly one condition: other GPU, or more memory."""
@@ -2331,7 +2513,7 @@ class Scheduler:
         n = self.counts()
         if (n.get("PENDING") or n.get("ADMITTED") or self.helpers or self.notes
                 or self.launching or self.recovering or self.launch_done or self.want
-                or self.showing or self.stopping or self.dead):
+                or self.showing or self.stopping or self.dead or self.killed):
             return env_float("GPUQ_TICK_BUSY", 3)
         if n.get("RUNNING"):
             return env_float("GPUQ_TICK_RUN", 10)
