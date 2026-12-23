@@ -188,7 +188,7 @@ WINDOWS = {"1h": (900, 2700), "6h": (5400, 16200), "24h": (21600, 64800),
            "3d": (86400, 172800)}  # seconds before and after now
 RED, GREEN, YELLOW = (224, 108, 117), (152, 195, 121), (229, 192, 123)
 BLUE, MAGENTA, CYAN = (97, 175, 239), (198, 120, 221), (86, 182, 194)
-ORANGE, FG, BG = (209, 154, 102), (205, 214, 223), (26, 29, 35)
+ORANGE, BG = (209, 154, 102), (26, 29, 35)
 GREY = (150, 156, 168)  # secondary text: contrast >= 6 on the dark background, never dim
 ANSI = {RED: 31, GREEN: 32, YELLOW: 33, BLUE: 34, MAGENTA: 35, CYAN: 36}
 PALETTE = [BLUE, MAGENTA, CYAN, YELLOW, GREEN, ORANGE, RED, (171, 178, 191)]
@@ -196,7 +196,6 @@ NOWC, INK = RED, BG
 STATE_RGB = {"running": GREEN, "starting": GREEN, "queued": CYAN, "held": YELLOW,
              "trigger": MAGENTA, "blocked": GREY, "done": GREY, "failed": RED, "cancelled": GREY,
              "killed": ORANGE}
-INDIGO, HAIR = (129, 140, 248), (92, 96, 103)  # gq top: your jobs and the bars; rules and ticks
 LIVE = ("running", "starting")
 SPARK = " ▁▂▃▄▅▆▇█"
 WAIT_GLYPH = {"held": "‖", "trigger": "◇"}
@@ -438,17 +437,21 @@ def ticks(t0, t1, cols, min_gap=9):
 
 def render_text(bars, foreign, gpu_list, now, since=None, until=None, color=None,
                 width=None, table=True, cards=None, cores=None, me=None, all_rows=False,
-                height=None, head=True, room=None, picked=(), palette=None):
+                height=None, head=True, room=None, picked=(), look=None):
     """The timeline for a terminal. Default window: 6 h back, 18 h ahead.
     head=False leaves out the title and the legend (gq top has its own).
     room: the lines for all the GPUs together; each GPU keeps its line, the
     jobs that do not fit are counted (+3). picked: ids of jobs to light up;
     they always show.
-    palette: {user: colour} in the place of our own; it also draws a finer
-    ruler and puts the other users before the names of their jobs (gq top).
+    look: a looks.Look (gq top), with the colours and the shape of the bars;
+    it also draws a finer ruler and puts the other users before the names of
+    their jobs.
     cards (the snapshot's GPU cards) add the memory strip and the GPU header;
     cores (the snapshot's core counts) add the CPU lane."""
-    mode = color_mode(color)
+    mode = look.mode if look else color_mode(color)
+    grey, red, nowc = (look.grey, look.bad, look.now) if look else (GREY, RED, NOWC)
+    ink, dark, shape = (look.bg, look.shade, look.bars) if look else (INK, shade, "solid")
+    now_mark = look.nowline if look else "┃"
     width = max(60, width or shutil.get_terminal_size((120, 40)).columns)
     t0 = since if since is not None else now - WINDOWS["24h"][0]
     t1 = until if until is not None else now + WINDOWS["24h"][1]
@@ -457,10 +460,10 @@ def render_text(bars, foreign, gpu_list, now, since=None, until=None, color=None
     cw = width - lab - 1  # chart columns
     col = lambda t: int((t - t0) / (t1 - t0) * cw)  # noqa: E731
     ncol = col(now) if t0 <= now <= t1 else None
-    colors = palette or user_colors([b["user"] for b in bars], me)
-    if palette:
+    colors = look.people if look else user_colors([b["user"] for b in bars], me)
+    if look:
         bars = [b if b["user"] == me else dict(b, name=f"{b['user']}: {clean_name(b['name'])}") for b in bars]
-    ucol = lambda u: colors.get(u, GREY) if mode else None  # noqa: E731
+    ucol = lambda u: colors.get(u, grey) if mode else None  # noqa: E731
     by_gpu = {c["index"]: c for c in cards or []}
     g = Grid(width)
     X0 = lab + 1
@@ -498,30 +501,29 @@ def render_text(bars, foreign, gpu_list, now, since=None, until=None, color=None
     if room is None:
         g.text(ln, 0, time.strftime("%a %d %b", time.localtime(t0)), S(bold=True))
     else:
-        g.text(ln, 0, "┼", S(fg=HAIR if mode else None))
-        g.text(ln, 2, "TIMELINE", S(bold=True))
+        look.head(g, ln, "TIMELINE")
     marks = []
-    for k in range(cw) if not palette else ():
+    for k in range(cw) if not look else ():
         rule[X0 + k] = ["─", S(fg=GREY if mode else None, dim=bool(mode))]
-    for t in ticks(t0, t1, cw, 2) if palette else ():
-        rule[X0 + min(cw - 1, col(t))] = ["╷", S(fg=HAIR if mode else None)]
+    for t in ticks(t0, t1, cw, 2) if look else ():
+        rule[X0 + min(cw - 1, col(t))] = ["╷", look.ink("hair")]
     for t in ticks(t0, t1, cw):
         c = col(t)
         lt = time.localtime(t)
         day = lt.tm_hour == 0 and lt.tm_min == 0
         text = time.strftime("%a %d" if day else "%H:%M", lt)
-        if ncol is not None and (-9 < c - ncol < 5 if palette and mode else -12 < c - ncol < 11):  # the time now
+        if ncol is not None and (-9 < c - ncol < 5 if look and mode else -12 < c - ncol < 11):  # the time now
             continue
         if X0 + c + len(text) <= width:
             g.text(ln, X0 + c, text, S(bold=day))
-            rule[X0 + c] = ["│" if palette else "┬", S(fg=GREY if mode else None, bold=day)]
+            rule[X0 + c] = ["│" if look else "┬", S(fg=grey if mode else None, bold=day)]
             marks.append(X0 + c)
     if ncol is not None:
-        chip = bool(palette and mode)
+        chip = bool(look and mode)
         now_t = f" {hm(now)} " if chip else "now " + hm(now)
         g.text(ln, max(X0, min(X0 + ncol - 2 - chip, width - len(now_t))), now_t,
-               S(fg=INK, bg=NOWC, bold=True) if chip else S(fg=NOWC if mode else None, bold=True))
-        rule[X0 + ncol] = ["┃" if palette else "▼", S(fg=NOWC if mode else None, bold=True)]
+               S(fg=ink, bg=nowc, bold=True) if chip else S(fg=nowc if mode else None, bold=True))
+        rule[X0 + ncol] = [now_mark if look else "▼", S(fg=nowc if mode else None, bold=True)]
 
     def lane_rows(lane_bars, most=None):
         """Sub-rows with no overlap of bars or labels: each bar reserves at
@@ -565,24 +567,32 @@ def render_text(bars, foreign, gpu_list, now, since=None, until=None, color=None
         nc = ncol if ncol is not None else (cw if now > t1 else -1)
         cells = []  # (char, style) for columns a..z-1
         for k in range(a, z):
-            if st in LIVE:
+            if mode and shape == "hatch" and (st == "queued" or st in LIVE and k >= nc and kind != "unknown"):
+                cells.append(("╌" if st == "queued" else "╱", S(fg=dark(u, .7))))
+            elif mode and shape == "line" and st in LIVE and (k < nc or kind != "unknown"):
+                cells.append(("━", S(fg=u, bg=dark(u, .26))) if k < nc else ("─", S(fg=dark(u, .8), bg=dark(u, .13))))
+            elif mode and shape in ("soft", "gradient") and st in LIVE and (k < nc or kind != "unknown"):
+                far = (k - a) / max(1, nc - a) if k < nc else (k - nc) / max(1, z - nc)
+                f = (.6 if k < nc else .3) if shape == "soft" else .45 + .55 * far if k < nc else .42 - .27 * far
+                cells.append((" ", S(fg=ink, bg=dark(u, f), bold=k < nc)))
+            elif st in LIVE:
                 if k < nc:
-                    cells.append(("█" if not mode else " ", S(fg=INK, bg=u, bold=True)))
+                    cells.append(("█" if not mode else " ", S(fg=ink, bg=u, bold=True)))
                 elif kind == "unknown":
                     cells.append(("▓▒░"[min(2, k - nc)], S(fg=u)))
                 else:
                     ch = "▓" if not mode else " "
-                    cells.append((ch, S(fg=(235, 235, 240), bg=shade(u, .42)) if mode else PLAIN))
+                    cells.append((ch, S(fg=(235, 235, 240), bg=dark(u, .42)) if mode else PLAIN))
             elif st == "queued":
-                cells.append(("╌", S(fg=shade(u, .75), bg=shade(u, .24)) if mode else PLAIN))
+                cells.append(("╌", S(fg=dark(u, .75), bg=dark(u, .24)) if mode else PLAIN))
             elif st == "failed":
-                cells.append(("─", S(fg=RED, bg=shade(RED, .2)) if mode else PLAIN))
+                cells.append(("─", S(fg=red, bg=dark(red, .2)) if mode else PLAIN))
             else:
-                c0 = u if st == "done" else GREY
-                cells.append(("─", S(fg=shade(c0, .6), bg=shade(c0, .16)) if mode else PLAIN))
+                c0 = u if st == "done" else grey
+                cells.append(("─", S(fg=dark(c0, .6), bg=dark(c0, .16)) if mode else PLAIN))
         # plain text: the first cell keeps the state glyph, the label follows
         lead = 0 if mode or st == "failed" else 1
-        label = store.clean(bar_label(b, now, room - lead, b["user"] if palette else me))
+        label = store.clean(bar_label(b, now, room - lead, b["user"] if look else me))
         if lead:
             label = {"queued": "╌", "done": "─", "cancelled": "─"}.get(st, "█") + label
         if kind == "unknown":  # the fade goes after the label, so both show
@@ -608,17 +618,17 @@ def render_text(bars, foreign, gpu_list, now, since=None, until=None, color=None
                 elif st == "queued":
                     stl = S(fg=u, bg=base[1], bold=mine)
                 elif st == "failed":
-                    stl = S(fg=RED if mode else None, bg=base[1], bold=True)
+                    stl = S(fg=red if mode else None, bg=base[1], bold=True)
                 else:
                     stl = S(fg=(200, 200, 205) if mode else None, bg=base[1])
             else:  # the part of a label past its bar: quieter than the bar
-                c0 = RED if st == "failed" else (u if st != "cancelled" else GREY)
-                stl = S(fg=shade(c0, .9 if palette else .8) if mode else None,
+                c0 = red if st == "failed" else (u if st != "cancelled" else grey)
+                stl = S(fg=dark(c0, .9 if look else .8) if mode else None,
                         dim=st in ("done", "cancelled") and bool(mode))
             ln[X0 + k] = [ch, stl]
         if b["id"] in picked and mode:
             for k in range(a, min(cw, max(z, a + len(label)))):
-                ln[X0 + k][1] = S(fg=INK, bg=FG, bold=True) if k < z else S(fg=FG, bold=True)
+                ln[X0 + k][1] = look.chip("pick") if k < z else look.ink("pick", True)
 
     def spark(ln, lane_bars, amount, cap):
         """One row: per column, the sum of amount(b) of the bars active then,
@@ -660,7 +670,7 @@ def render_text(bars, foreign, gpu_list, now, since=None, until=None, color=None
         for ln in lines:
             ch, st = ln[X0 + ncol]
             if (ch == " " and st == PLAIN) or ch == "·":  # never inside a label
-                ln[X0 + ncol] = ["┃", S(fg=NOWC if mode else None, bold=True)]
+                ln[X0 + ncol] = [now_mark, S(fg=nowc if mode else None, bold=True)]
 
     # GPU lanes (a blank line before each)
     placed = [b for b in bars if b["start"] is not None and b["start"] < t1 and
@@ -702,17 +712,18 @@ def render_text(bars, foreign, gpu_list, now, since=None, until=None, color=None
             g.text(lines[0], 0, f"GPU {lane}"[:lab], S(bold=True))
             if fm and not mine_b:
                 g.text(lines[0], max(X0, X0 + (ncol or 0) + 2), f"{fm / 1024:.0f}G used outside gpuq",
-                       S(fg=GREY if mode else None))
+                       S(fg=grey if mode else None))
             rest = len({b["id"] for b in mine_b} - drawn)
             if fm and mine_b and len(lines) > 1:
-                g.text(lines[1], 0, f"+{fm / 1024:.0f}G" + " foreign" * (not rest), S(fg=RED if mode else None))
+                g.text(lines[1], 0, f"+{fm / 1024:.0f}G" + " foreign" * (not rest), S(fg=red if mode else None))
             if rest:
-                g.text(lines[-1], lab - 1 - len(f"+{rest}"), f"+{rest}", S(fg=GREY if mode else None))
+                g.text(lines[-1], lab - 1 - len(f"+{rest}"), f"+{rest}", S(fg=grey if mode else None))
             lines = above + lines
+            hours = {"dots": "·", "crosses": "+", "none": " "}.get(look and look.grid, "│")
             for ln in lines if mode else ():  # the hours go down through the empty cells
                 for k in marks:
-                    if ln[k] == [" ", PLAIN]:
-                        ln[k] = ["│", S(fg=shade(GREY, .33))]
+                    if ln[k] == [" ", PLAIN] and hours != " ":
+                        ln[k] = [hours, S(fg=dark(grey, .33 if hours == "│" else .6))]
         now_column(lines)
 
     # CPU core pool
@@ -739,7 +750,7 @@ def render_text(bars, foreign, gpu_list, now, since=None, until=None, color=None
             glyph = WAIT_GLYPH.get(b["state"], "⋯")
             why = store.clean(b["reason"] or b["state"])
             text = f"#{b['id']} {mid_cut(clean_name(b['name']), 24)}" + \
-                ("" if palette or b["user"] == me else f" · {b['user']}") + f" ({why})"
+                ("" if look or b["user"] == me else f" · {b['user']}") + f" ({why})"
             text = text[:cw - 3]
             if x + len(text) + 4 > cw:
                 if lines == 3:
@@ -747,13 +758,13 @@ def render_text(bars, foreign, gpu_list, now, since=None, until=None, color=None
                 ln, x, lines = g.line(), 0, lines + 1
                 if lines == 1:
                     g.text(ln, 0, f"WAIT {len(waiting)}", S(bold=True))
-            g.text(ln, X0 + x, glyph, S(fg=STATE_RGB.get(b["state"], GREY) if mode else None,
-                                        bold=True))
+            g.text(ln, X0 + x, glyph, look.state(b["state"], True) if look else
+                   S(fg=STATE_RGB.get(b["state"], GREY) if mode else None, bold=True))
             x = g.text(ln, X0 + x + 2, text, S(fg=ucol(b["user"]))) - X0 + 3
             shown += 1
         if shown < len(waiting):
             g.text(ln, max(X0, width - 12), f"… +{len(waiting) - shown} more",
-                   S(fg=GREY if mode else None))
+                   S(fg=grey if mode else None))
 
     if table:
         g.line()

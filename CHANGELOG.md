@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.2.5
+
+**`gq top`: each user chooses the look**
+- `m` opens the setup, as in htop. The screen shows each change at once; Enter saves, Esc brings back
+  what was. The choice is in the user's own `~/.config/gpuq/prefs.json`.
+- 20 themes: classic, indigo, orange, lime, amber, matrix, mono, synthwave, dracula, nord, gruvbox,
+  monokai, tokyo, catppuccin, rose-pine, everforest, solarized, colorblind, and the light ones paper
+  and latte. Any colour of a theme can be changed.
+- 14 styles for the memory bar, one with the part of each job; 5 for the bars of the timeline; the load
+  as dots, blocks or a bar; the titles, the marks, the hours of the timeline and the layout.
+- New default look: the theme classic, the memory green, yellow from 60% and red from 90%, thin bars on
+  the timeline. For the look of 0.2.4 choose indigo, `its colour` theme and `timeline bars` solid.
+- The bottom of the screen always names every key of the job under the cursor, on two lines if the
+  window is narrow. Before, a long line lost some of them.
+- `m` no longer switches a job between shareable and reserved: Enter, then the field `mode`.
+
 ## 0.2.4
 
 **`gq top`**

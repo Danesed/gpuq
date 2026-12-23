@@ -12,6 +12,7 @@ import time
 import pytest
 
 from gpuq import gantt, tui
+from gpuq.looks import Look
 from test_queue import held, queue
 
 UP, DOWN, LEFT, RIGHT = "\x1b[A", "\x1b[B", "\x1b[D", "\x1b[C"
@@ -130,6 +131,22 @@ def test_the_card_fits_a_small_window(env, top):
     t.wait("Enter change", "Space mark", "+- priority", "c cancel", "q quit")
     t.keys("\n").wait("CHANGE #1 a", "place", "among your queued jobs", "Esc close")
     t.keys("9", "\n").wait("among --gpu-ids 9", "CHANGE #1 a")  # a long message is not cut
+
+
+@pytest.mark.parametrize("w,h", [(149, 51), (134, 37), (120, 30), (100, 30), (89, 46), (80, 24)])
+def test_every_shortcut_is_at_the_bottom_for_every_job(w, h):
+    snap, tall = busy(), set()
+    snap["jobs"][-1]["state"] = "HELD"
+    rows = tui.shown(snap, folded=False)
+    for sel, marks in ((0, ()), (12, ()), (len(rows) - 1, ()), (12, {rows[12]["id"]})):
+        lines, _ = tui.frame(snap, sel, w, h, marks=marks, folded=False, last="x")
+        about = max(n for n, t in enumerate(lines) if t.startswith(f" #{rows[sel]['id']} "))
+        foot = " ".join(lines[about:])
+        for key, word in tui.keys_for(rows[sel], len(marks)):
+            assert f"{key} {word}" in foot
+        assert "m setup" in foot and lines[-1].endswith("q quit")
+        tall.add(next(n for n, t in enumerate(lines) if t.startswith("┼ QUEUE")))
+    assert len(tall) == 1                                                   # and the screen does not move
 
 
 def test_the_last_line_names_what_the_job_can_do(env):
@@ -257,16 +274,17 @@ def many_users():
 def test_a_user_has_one_colour_on_the_whole_screen_and_never_that_of_an_error(monkeypatch):
     monkeypatch.setenv("COLORTERM", "truecolor")
     snap = many_users()
-    colors = tui.palette(snap)
-    assert colors["alice"] == gantt.INDIGO and len(colors) == 11                # and bob, outside gpuq
-    assert not {gantt.RED, gantt.ORANGE, gantt.GREY, gantt.INDIGO} & {c for u, c in colors.items() if u != "alice"}
+    look = Look().meet(snap)
+    colors = dict(look.people)
+    assert colors.pop("alice") == look.job and len(colors) == 10               # and bob, outside gpuq
+    assert not {look.bad, look.alien, look.grey, look.job} & set(colors.values())
     lines, _ = tui.frame(snap, sel=9, width=150, height=50, color=True, last="")
     plain = [re.sub("\x1b\\[[0-9;]*m", "", t) for t in lines]
     assert "8 running (1 yours)" in plain[0] and "70 queued (1 yours)" in plain[0]
     chart = "\n".join(plain[next(n for n, t in enumerate(plain) if "TIMELINE" in t):])
     assert "#2 user2: " in chart and "#1 t " in chart                          # the user first, not you
     snap["bars"][-1]["start"] = None
-    assert tui.whole(snap, [0, 1, 2, 3], 150, False)[-1].count(snap["bars"][-1]["user"]) == 1
+    assert tui.whole(snap, [0, 1, 2, 3], 150, Look())[-1].count(snap["bars"][-1]["user"]) == 1
 
 
 def test_your_jobs_have_a_place_on_the_timeline_before_those_of_the_others():
@@ -329,13 +347,13 @@ def test_the_search_leaves_the_gpus_as_they_are():
 
 def test_pages_scroll_and_stay_in_their_text():
     text = [str(n) for n in range(100)]
-    lines, off = tui.page("t", "", text, 10**6, 80, 24, False)
+    lines, off = tui.page("t", "", text, 10**6, 80, 24, Look())
     assert off == 100 - 22 and lines[-2] == "99" and "↑ 78 lines" in lines[-1]
-    lines, off = tui.page("t", "", text, 0, 80, 24, False, end=True)
+    lines, off = tui.page("t", "", text, 0, 80, 24, Look(), end=True)
     assert off == 0 and lines[-2] == "99"
-    lines, off = tui.page("t", "", text, 5, 80, 24, False, fixed=2)
+    lines, off = tui.page("t", "", text, 5, 80, 24, Look(), fixed=2)
     assert lines[1:4] == ["0", "1", "7"]
-    assert len(tui.page("t", "", ["one"], 3, 80, 24, False)[0]) == 24
+    assert len(tui.page("t", "", ["one"], 3, 80, 24, Look())[0]) == 24
 
 
 # ---------------------------------------------------------------- the new keys, in a real terminal

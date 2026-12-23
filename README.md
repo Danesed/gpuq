@@ -264,11 +264,12 @@ or the last line of its log. The bar of that job is lit. `+3` beside a GPU of th
 with no room: `t` shows them all. Memory over what a job asked is red, with a `!`. The timeline needs about
 28 lines and 80 columns.
 
-Your jobs are indigo; each other user has one colour on the whole screen, and stands before the name of
-the job on the timeline (with more than 5 other users the colours repeat). If the timeline has no room for
+Each user has one colour on the whole screen (you: blue), and the others stand before the names of their
+jobs on the timeline (with more than 5 other users the colours repeat). If the timeline has no room for
 every job, those that run come first, then yours. `u` leaves only your jobs in the queue.
 
-Arrow keys, PgUp, PgDn, Home and End move the cursor; the last line names the keys that work on that job.
+Arrow keys, PgUp, PgDn, Home and End move the cursor; the bottom of the screen names the keys that work
+on that job (in a narrow window on two lines).
 **Enter** opens the card of a queued job: GPU, priority, memory, mode and place, changed with the arrows
 or by typing; Enter saves, Esc closes. **Space** marks several jobs, and the card and the keys then act on
 all of them. `l` shows the log live (scroll up to stop, End to follow again), `h` hold/release, `c` cancel,
@@ -277,6 +278,22 @@ all of them. `l` shows the log live (scroll up to stop, End to follow again), `h
 key, `q` quits.
 
 ![gq top](docs/img/top.png)
+
+`m` opens the **setup**, as in htop: each user chooses their own look, and the screen shows every change at
+once. ↑ ↓ choose a field, ← → change it, Tab turns the page, Enter saves, Esc brings back what was.
+
+| Page | What you choose |
+|---|---|
+| theme | 20 themes: `classic` (the default), `indigo`, `orange`, `lime`, `amber`, `matrix`, `mono`, `synthwave`, `dracula`, `nord`, `gruvbox`, `monokai`, `tokyo`, `catppuccin`, `rose-pine`, `everforest`, `solarized`, `colorblind`, and the light ones `paper` and `latte`; the background; the other users in colours or grey; back to the defaults |
+| bars | the memory bar (14 styles; `jobs` shows the part of each job), its length and colour; the load as dots, blocks or a bar; the bars of the timeline |
+| marks | the titles, the branches between a GPU and its jobs, the cursor, the hour lines, the line of now |
+| layout | the timeline below or above the queue, or none; its hours (6 to 48); the rows of the queue; air between the GPUs; the lines about the job under the cursor; the refresh |
+| colours | any colour of the theme, from a palette or typed (`ff6220`) |
+
+The choice is in `~/.config/gpuq/prefs.json` of the user, under `top`. A light theme brings its own
+background; the others keep that of the terminal.
+
+![the setup of gq top, here with the theme orange](docs/img/setup.png)
 
 **`gq ui`** — the web dashboard. It runs only while the command runs, as you. It listens on a
 Unix socket in a new private folder (mode 0700), so only you can connect: the kernel names

@@ -9,7 +9,7 @@ import textwrap
 import time
 
 from . import gantt, store
-from .gantt import (CYAN, GREY, LIVE, ORANGE, PLAIN, RED, STATE_RGB, YELLOW, Grid, S, dur, hm,
+from .gantt import (GREY, LIVE, ORANGE, PLAIN, RED, STATE_RGB, YELLOW, Grid, S, dur, hm,
                     mid_cut)
 from .store import clean, fmt_mem
 
@@ -19,7 +19,6 @@ GLYPH = {"running": "●", "starting": "●", "queued": "◌", "held": "‖", "d
          "failed": "✕", "cancelled": "–", "killed": "✕"}
 ORDER = {"running": 0, "starting": 0, "queued": 1, "held": 2}
 BAR = 16  # cells of a GPU memory bar
-ACCENT, SELBG = CYAN, (44, 49, 60)
 INFO_COLOR = ("running", "starting", "queued", "held")
 
 

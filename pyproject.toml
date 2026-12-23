@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gpuq"
-version = "0.2.4"
+version = "0.2.5"
 description = "A small GPU job queue for one multi-GPU Linux server"
 readme = "README.md"
 license = {text = "MIT"}

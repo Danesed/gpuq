@@ -12,7 +12,7 @@ import urllib.request
 
 import pytest
 
-from gpuq import api, cli, gpu, store, tui, web
+from gpuq import api, cli, gpu, looks, store, tui, web
 
 
 def test_no_flags_learns_memory_cores_and_duration(env):
@@ -266,7 +266,7 @@ def test_tui_frames(env):
     assert lines[0].startswith(" GPUQ TOP ")
     assert any(t.startswith("  GPU 0  LOAD ") and "░" in t for t in lines)
     assert any(t.startswith("┼ QUEUE ") and t.endswith("─┼") for t in lines)
-    lines, _ = tui.page("keys", "", tui.help_lines(None), 0, 100, 40, False)
+    lines, _ = tui.page("keys", "", tui.help_lines(looks.Look()), 0, 100, 40, looks.Look())
     assert any("pin it to GPUs" in t for t in lines) and len(lines) == 40
     lines, _ = tui.frame(snap, width=130, height=30, query="job7job7", mine_only=True)
     assert "search: job7job7" in lines[0] and "my jobs only" in lines[0]
