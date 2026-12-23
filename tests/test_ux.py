@@ -247,7 +247,7 @@ def test_run_autostarts_the_agent(env, monkeypatch):
 def test_tui_frames(env):
     snap = api.call("snapshot")
     lines, ids = tui.frame(snap, width=100, height=30)
-    assert ids == [] and len(lines) == 30 and "gpuq top" in lines[0]
+    assert ids == [] and len(lines) == 30 and "GPUQ TOP" in lines[0]
     assert "Nothing runs or waits" in "\n".join(lines) and "q quit" in lines[-1]
     env.gq("caps", "--max-queued", "1000")  # 120 waiting jobs: above the default 100
     for i in range(120):
@@ -263,15 +263,15 @@ def test_tui_frames(env):
     assert "\x1b[" not in "\n".join(lines)                           # no colour unless asked
     colored, _ = tui.frame(snap, sel=3, width=120, height=40, color=True)
     assert "\x1b[" in colored[0] and len(colored) == 40
-    assert lines[0].startswith("━━━ gpuq top ━━━")                  # the labstatus look
-    assert any(t.startswith("  GPU 0  util ") and "░" in t for t in lines)
-    assert any(t.startswith("━━━ queue ━━━") for t in lines)
+    assert lines[0].startswith(" GPUQ TOP ")
+    assert any(t.startswith("  GPU 0  LOAD ") and "░" in t for t in lines)
+    assert any(t.startswith("┼ QUEUE ") and t.endswith("─┼") for t in lines)
     lines, _ = tui.page("keys", "", tui.help_lines(None), 0, 100, 40, False)
     assert any("pin it to GPUs" in t for t in lines) and len(lines) == 40
     lines, _ = tui.frame(snap, width=130, height=30, query="job7job7", mine_only=True)
     assert "search: job7job7" in lines[0] and "my jobs only" in lines[0]
     out = env.gq("top", "--once", "--width", "100", "--height", "30")
-    assert "GPU 0" in out and "gpuq top" in out
+    assert "GPU 0" in out and "GPUQ TOP" in out
     done = env.submit("--mem", "1G", "--hold", "--", "true")
     env.gq("cancel", str(done))
     snap = api.call("snapshot")
@@ -282,7 +282,7 @@ def test_tui_frames(env):
 
 
 def test_top_gpu_tree_and_sparkline():
-    """gq top: each GPU as a labstatus dashboard shows it, its jobs as a tree under it;
+    """gq top: each GPU with its load and memory on a line, its jobs as a tree under it;
     the 6 main colours print as plain 8-colour ANSI codes."""
     job = dict(id=6, user="alice", uid=1, name="train", state="RUNNING", mem_mb=40960,
                mode="shareable", start_ts=1_800_000_000 - 4500, end_ts=None, used={0: 32768},
@@ -295,14 +295,15 @@ def test_top_gpu_tree_and_sparkline():
                 bars=[], cores=dict(pool=32, used=8, free=24), config=dict(gpus="all"))
     lines, _ = tui.frame(snap, width=120, height=40, hist={0: [0, 50, 100]}, timeline=False)
     gpu = next(t for t in lines if t.startswith("  GPU 0"))
-    assert "util ████████░░  85%          ▁▃▆   mem █████░░░░░ 55/94G" in gpu   # sparkline: fixed width 12
+    dots = " " * 10 + "\u2800\u28fc"                                    # two samples a cell, fixed width 12
+    assert f"LOAD  85% {dots}   MEM ██████░░░░ 55/94G   37G free" in gpu
     job_ln, proc_ln = lines[lines.index(gpu) + 1], lines[lines.index(gpu) + 2]
     assert job_ln.startswith("▸   ├─ ") and job_ln.split()[2:] == \
         ["#6", "alice", "train", "32.0/40.0G", "1h15m"]
     assert proc_ln.startswith("    └─ ") and proc_ln.split()[1:] == \
         ["pid", "4242", "bob", "not", "gpuq", "2.9G"]
     colored, _ = tui.frame(snap, width=120, height=40, color=True)
-    assert "\x1b[0;32m" in "\n".join(colored) and "\x1b[0;1;36m" in colored[0]
+    assert "\x1b[0;32m" in "\n".join(colored) and "\x1b[0;1;32m" in colored[0]
 
 
 def test_compact_ages():

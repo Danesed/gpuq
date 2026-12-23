@@ -1,32 +1,32 @@
-━━━ gpuq top ━━━  alice  14:04:33   ● 5 running   ◌ 6 queued   ‖ 1 held   cores 40/142
-  GPU 0  util ━━━━━━━━━━  64% ▃▃▄▄▄▄▄▄▄▄▄▄   mem ━━━━━━━━━━ 56/94G   24G free
-▸   ├─ #6      alice  train --lr 1e-4 --epochs 50  32.0/40.0G  1h12m  ends 15:52 (in 1h47m)
-    └─ #7      bob    finetune --model vit-l       24.0/30.0G    36m  ends 18:28 (in 4h23m)
-  GPU 1  util ━━━━━━━━━━  91% ▅▅▅▅▅▅▅▅▅▅▅▅   mem ━━━━━━━━━━ 48/94G   34G free
-    └─ #8      alice  train --lr 3e-5 --epochs 80  48.0/60.0G  2h30m  ends 17:34 (in 3h29m)
-  GPU 2  util ━━━━━━━━━━  12% ▁▁▁▁▁▁▁▁▁▁▁▁   mem ━━━━━━━━━━ 29/94G   58G free
-    ├─ #9      carol  sweep lr=0.01                14.4/18.0G    24m  ends 15:40 (in 1h35m)
-    └─ #10     carol  sweep lr=0.003               14.4/18.0G    18m  ends 15:46 (in 1h41m)
-  GPU 3  util ━━━━━━━━━━   0% ▁▁▁▁▁▁▁▁▁▁▁▁   mem ━━━━━━━━━━ 21/94G   73G free
+ GPUQ TOP   alice  11:54:18   ● 5 running (2 yours)   ◌ 6 queued   ‖ 1 held   cores 40/142  ──────────────────────────────────────────────┼
+  GPU 0  LOAD  64% ⣀⣀⣠⣤⣤⣤⣤⣤⣶⣶⣶⣶   MEM ━━━━━━━━━━ 56/94G   24G free
+▸   ├─ #6      alice  train --lr 1e-4 --epochs 50  32.0/40.0G  1h12m  ends 13:42 (in 1h47m)
+    └─ #7      bob    finetune --model vit-l       24.0/30.0G    36m  ends 16:18 (in 4h23m)
+  GPU 1  LOAD  91% ⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿   MEM ━━━━━━━━━━ 48/94G   34G free
+    └─ #8      alice  train --lr 3e-5 --epochs 80  48.0/60.0G  2h30m  ends 15:24 (in 3h29m)
+  GPU 2  LOAD  12% ⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀   MEM ━━━━━━━━━━ 29/94G   58G free
+    ├─ #9      carol  sweep lr=0.01                14.4/18.0G    24m  ends 13:30 (in 1h35m)
+    └─ #10     carol  sweep lr=0.003               14.4/18.0G    18m  ends 13:36 (in 1h41m)
+  GPU 3  LOAD   0% ⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀   MEM ━━━━━━━━━━ 21/94G   73G free
     └─ pid 24  alice  not gpuq                          20.5G
 
-━━━ queue ━━━  6 queued · 1 held · ↓ 1 below · f: 5 finished · 1 of yours failed today
+┼ QUEUE  6 queued · 1 held  ↓ 1 below  f: 5 finished  1 of yours failed today ────────────────────────────────────────────────────────────┼
   ID     NAME                        GPU      MEM  PRIO  STARTS          WAITS FOR
-  ◌ #11  train --epochs 100          any    80.0G     0  ~15:46 · GPU 2  GPU memory
-  ◌ #12  eval --ckpt model.pt        any    12.0G     0  ~19:46 · GPU 3  after #11
-  ◌ #13  summary                     any     1.0G     0  ~20:26 · GPU 0  after #12
-  ◌ #14  bench --batch 128 (timing)  alone    GPU     0  ~17:34 · GPU 1  a free GPU
+  ◌ #11  train --epochs 100          any    80.0G     0  ~13:36 · GPU 2  GPU memory
+  ◌ #12  eval --ckpt model.pt        any    12.0G     0  ~17:36 · GPU 3  after #11
+  ◌ #13  summary                     any     1.0G     0  ~18:16 · GPU 0  after #12
+  ◌ #14  bench --batch 128 (timing)  alone    GPU     0  ~15:24 · GPU 1  a free GPU
   ◌ #17  report                      any     2.0G     0  ?               a file
-  ◌ #15  train --lr 1e-5             any    85.0G    -1  ~18:28 · GPU 0  GPU memory
+  ◌ #15  train --lr 1e-5             any    85.0G    -1  ~16:18 · GPU 0  GPU memory
 
-━━━ timeline          13:00     now 14:04             16:00     17:00      18:00     19:00      20:00     21:00      22:00     23:00
-             ─────────┬───────────▼───────────────────┬─────────┬──────────┬─────────┬──────────┬─────────┬──────────┬─────────┬───────────
-GPU 0                #6 train --lr 1e-4 --epochs 50 · ends 15:52 · 1h12m   │    #15 train --lr 1e-5 · at 18:28 · 8h╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
-                      │    #7 finetune --model vit-l · ends 18:28 · 36m · bob        │          │   #13 summary · at 20:26 · 5m│
-GPU 1        #8 train --lr 3e-5 --epochs 80 · ends 17:34 · 2h30m           │         │          │         │          │         │
-                      │           ┃                   │         │     ▣#14 bench --batch 128 (timing) · at 17:34 · 1h│         │
-GPU 2                 │      #9 sweep lr=0.01      #11 train --epochs 100 · at 15:46 · 4h╌╌╌╌   │         │          │         │
-                      │       #10 sweep lr=0.003 · ends 15:46 · 18m · carol│         │          │         │          │         │
-GPU 3                 │           ┃                   │         │          │         │       #12 eval --ckpt model.pt · at 19:46 · 40m
+┼ TIMELINE   10:00      11:00   11:54        13:00     14:00      15:00     16:00      17:00     18:00      19:00     20:00      21:00
+             │  ╷  ╷ ╷  │  ╷ ╷  ╷ ┃  ╷  ╷ ╷  │  ╷ ╷  ╷ │  ╷  ╷ ╷  │  ╷ ╷  ╷ │  ╷  ╷ ╷  │  ╷ ╷  ╷ │  ╷  ╷ ╷  │  ╷ ╷  ╷ │  ╷  ╷ ╷  │  ╷ ╷  ╷
+GPU 0        │       #6 train --lr 1e-4 --epochs 50 · ends 13:42 · 1h12m    │   #15 train --lr 1e-5 · at 16:18 · 8h╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+             │          │  #7 bob: finetune --model vit-l · ends 16:18 · 36m           │         │  #13 summary · at 18:16 · 5m  │
+GPU 1        #8 train --lr 3e-5 --epochs 80 · ends 15:24 · 2h30m            │          │         │          │         │          │
+             │          │         ┃          │         │          │   ▣#14 bench --batch 128 (timing) · at 15:24 · 1h │          │
+GPU 2        │          │    #9 carol: swee…r=0.01 #11 train --epochs 100 · at 13:36 · 4h╌╌╌╌    │          │         │          │
+             │          │     #10 carol: sweep lr=0.003 · ends 13:36 · 18m  │          │         │          │         │          │
+GPU 3        │          │         ┃          │         │          │         │          │     #12 eval --ckpt model.pt · at 17:36 · 40m
  #6 train --lr 1e-4 --epochs 50  log epoch 12/50  loss 0.314  val 0.402
 l log   c cancel   R requeue   Space mark   / search   t timeline   f finished   ? all keys   q quit

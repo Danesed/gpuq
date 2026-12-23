@@ -224,7 +224,7 @@ def test_term_watch_redraws_and_ends_on_ctrl_c(env, monkeypatch, capsys):
     assert out.count("gpuq gantt") == 2 and calls == [5.0, 5.0]
 
 
-def test_text_on_bars_has_max_contrast_and_spark_is_fixed_width():
+def test_text_on_bars_has_max_contrast():
     from gpuq import gantt as gt
     bgs = [c for c in gt.PALETTE] + [gt.shade(c, f) for c in gt.PALETTE for f in (.16, .24, .42)]
     for bg in bgs:
@@ -233,7 +233,6 @@ def test_text_on_bars_has_max_contrast_and_spark_is_fixed_width():
         seq = gt._sgr(gt.S(fg=gt.GREY, bg=bg, dim=True), "256")
         assert ";2;" not in seq.split("m")[0].split("[")[1][:4] and "[0;2" not in seq   # never dim on a bar
         assert "44" not in seq.split(";")                                           # no theme colour as bg
-    assert len(gt.spark([50], width=gt.SPARK_W)) == gt.SPARK_W
 
 
 def test_x256_keeps_dark_text_dark():

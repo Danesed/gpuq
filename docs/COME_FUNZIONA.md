@@ -189,6 +189,9 @@ massimo 90 s, uno alla volta): quello che avvia in background viene fermato quan
   sotto il cursore, con il comando o l'ultima riga del suo log. La barra di quel job è accesa. `+3` accanto
   a una GPU della timeline conta i job senza posto: `t` li mostra tutti. La memoria oltre quella chiesta è
   rossa, con `!`. La timeline vuole circa 28 righe e 80 colonne.
+  I tuoi job sono indaco; ogni altro utente ha un colore solo in tutta la schermata, e nella timeline il
+  suo nome sta davanti a quello del job (con più di 5 altri utenti i colori si ripetono). Se nella timeline
+  non c'è posto per tutti, vengono prima i job in corso, poi i tuoi.
   Frecce, PagSu, PagGiù, Inizio e Fine muovono il cursore; l'ultima riga dice i tasti che valgono per
   quel job. **Invio** apre la scheda di un job in coda: GPU, priorità, memoria, modo e posizione, con le
   frecce o scrivendo il valore; Invio salva, Esc chiude. **Spazio** seleziona più job: la scheda e i

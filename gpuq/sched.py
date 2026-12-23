@@ -1299,7 +1299,8 @@ class Scheduler:
         self.helpers = {}  # (what, uid or job id) -> running helper (dict)
         self.recovering, self.recover_fail = set(), {}  # STARTING rows from a crash
         self.backoff = {}   # job id -> (launch tries, not before: monotonic s)
-        self.released = set()  # starving jobs whose barrier ended (logged once)
+        self.released = {r[0] for r in self.db.execute(  # starving jobs whose barrier ended (logged once)
+            "SELECT job FROM events WHERE kind='BARRIER_RELEASED'")}
         self.notes = {}        # uid -> [notification], one notify helper per user
         # System mode: units being started (systemd-run runs off the loop, R5-8):
         # job id -> {"p": Popen, "fd": pidfd, "path": launch file, "unit", "end"}

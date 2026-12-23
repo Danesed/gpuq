@@ -256,13 +256,17 @@ key or a control on that line acts on all of them; `x`, or a click on "4 jobs", 
 AI agents and scripts: read [AGENTS.md](AGENTS.md) (the same text as `gq help agents`). The
 tables are for people; `gq ls --json`, `gq show ID --json` and `gq status --json` are for programs.
 
-**`gq top`** — a live terminal view, in the look of a labstatus dashboard. From the top: each GPU
+**`gq top`** — a live terminal view. From the top: each GPU
 with its load, its memory and what runs on it, with name, memory and end (two jobs on a line if the
 window is low); a few rows of the queue, which scroll, with the planned start and what each job waits for;
 the timeline, 2 hours back and 10 ahead, with a bar for each job; the job under the cursor, with its command
 or the last line of its log. The bar of that job is lit. `+3` beside a GPU of the timeline counts the jobs
 with no room: `t` shows them all. Memory over what a job asked is red, with a `!`. The timeline needs about
 28 lines and 80 columns.
+
+Your jobs are indigo; each other user has one colour on the whole screen, and stands before the name of
+the job on the timeline (with more than 5 other users the colours repeat). If the timeline has no room for
+every job, those that run come first, then yours. `u` leaves only your jobs in the queue.
 
 Arrow keys, PgUp, PgDn, Home and End move the cursor; the last line names the keys that work on that job.
 **Enter** opens the card of a queued job: GPU, priority, memory, mode and place, changed with the arrows

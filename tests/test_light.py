@@ -33,7 +33,7 @@ def test_a_snapshot_has_only_the_finished_jobs_a_view_shows(env):
     assert [j["id"] for j in s["jobs"]] == [b["id"] for b in s["bars"]] == [live]
     assert s["ended"] == {"count": 60, "failed_today": 6}
     text = "\n".join(tui.frame(s, width=120, height=40)[0])
-    assert "f: 60 finished · 6 of yours failed today" in text
+    assert "f: 60 finished  6 of yours failed today" in text
     s = api.call("snapshot", finished=30)
     assert {j["name"] for j in s["jobs"]} == {f"old{i}" for i in range(30)} | {"true"}
     assert "and 55 more finished jobs" in view.home(s) or "55 more finished jobs" in view.home(s)

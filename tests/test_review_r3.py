@@ -348,6 +348,19 @@ def test_r3_2_barrier_gives_a_reason_and_has_a_maximum_hold(env, monkeypatch):
     assert any("BARRIER_RELEASED" in ln and str(big) in ln for ln in env.events().splitlines())
 
 
+def test_the_end_of_a_barrier_is_logged_once_also_after_a_restart(env, monkeypatch):
+    monkeypatch.setenv("GPUQ_STARVE", "0")
+    monkeypatch.setenv("GPUQ_BARRIER_MAX", "0")
+    s, run = one_gpu_with_a_running_job(env, service=False)
+    first = submit(env, ["true"], mem="90G")
+    s.tick()
+    again = env.sched()  # the daemon starts again, e.g. after gq upgrade
+    second = submit(env, ["true"], mem="90G")
+    again.tick()
+    noted = [ln.split("id=")[1].split()[0] for ln in env.events().splitlines() if "BARRIER_RELEASED" in ln]
+    assert noted == [str(first), str(second)]  # a job that was not noted yet still is
+
+
 def test_r3_2_high_priority_needs_an_operator(env):
     with pytest.raises(ops.UserError, match="operator"):
         req(NOBODY, "submit", cmd=["true"], env={}, cwd="/tmp", mem="1G", cores=0, prio=101,

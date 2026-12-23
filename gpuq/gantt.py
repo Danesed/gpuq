@@ -3,6 +3,7 @@
 The forecast replays the daemon's own policy (sched.choose and sched.Pool)
 on the current state, with each job's declared or estimated duration.
 """
+import functools
 import os
 import shutil
 import sys
@@ -195,6 +196,7 @@ NOWC, INK = RED, BG
 STATE_RGB = {"running": GREEN, "starting": GREEN, "queued": CYAN, "held": YELLOW,
              "trigger": MAGENTA, "blocked": GREY, "done": GREY, "failed": RED, "cancelled": GREY,
              "killed": ORANGE}
+INDIGO, HAIR = (129, 140, 248), (92, 96, 103)  # gq top: your jobs and the bars; rules and ticks
 LIVE = ("running", "starting")
 SPARK = " ▁▂▃▄▅▆▇█"
 WAIT_GLYPH = {"held": "‖", "trigger": "◇"}
@@ -217,6 +219,7 @@ _X256 = [(16 + 36 * i + 6 * j + k, (_LEVELS[i], _LEVELS[j], _LEVELS[k]))
         [(232 + i, (8 + 10 * i,) * 3) for i in range(24)]
 
 
+@functools.lru_cache(maxsize=1024)  # asked for every cell of a screen
 def _x256(rgb):
     """The nearest xterm-256 colour (cube or grey ramp), so dark stays dark."""
     return min(_X256, key=lambda e: sum((a - b) ** 2 for a, b in zip(e[1], rgb)))[0]
@@ -346,15 +349,6 @@ def meter(p, n=10):
     return "█" * k + "░" * (n - k)
 
 
-SPARK_W = 12  # samples in a GPU sparkline: fixed width from the first sample
-
-
-def spark(values, top=100, width=None):
-    """A sparkline of values (0..top): ▁ to █; left-padded with blanks to width."""
-    s = "".join(SPARK[1 + min(7, int(max(0, v) * 7 // max(1, top)))] for v in values)
-    return s.rjust(width) if width else s
-
-
 def header(g, name, meta="", mode=None):
     """A section bar: ━━━ name ━━━  meta (name bold, meta dim). Return the next x."""
     ln = g.line()
@@ -444,12 +438,14 @@ def ticks(t0, t1, cols, min_gap=9):
 
 def render_text(bars, foreign, gpu_list, now, since=None, until=None, color=None,
                 width=None, table=True, cards=None, cores=None, me=None, all_rows=False,
-                height=None, head=True, room=None, picked=()):
+                height=None, head=True, room=None, picked=(), palette=None):
     """The timeline for a terminal. Default window: 6 h back, 18 h ahead.
     head=False leaves out the title and the legend (gq top has its own).
     room: the lines for all the GPUs together; each GPU keeps its line, the
     jobs that do not fit are counted (+3). picked: ids of jobs to light up;
     they always show.
+    palette: {user: colour} in the place of our own; it also draws a finer
+    ruler and puts the other users before the names of their jobs (gq top).
     cards (the snapshot's GPU cards) add the memory strip and the GPU header;
     cores (the snapshot's core counts) add the CPU lane."""
     mode = color_mode(color)
@@ -461,7 +457,9 @@ def render_text(bars, foreign, gpu_list, now, since=None, until=None, color=None
     cw = width - lab - 1  # chart columns
     col = lambda t: int((t - t0) / (t1 - t0) * cw)  # noqa: E731
     ncol = col(now) if t0 <= now <= t1 else None
-    colors = user_colors([b["user"] for b in bars], me)
+    colors = palette or user_colors([b["user"] for b in bars], me)
+    if palette:
+        bars = [b if b["user"] == me else dict(b, name=f"{b['user']}: {clean_name(b['name'])}") for b in bars]
     ucol = lambda u: colors.get(u, GREY) if mode else None  # noqa: E731
     by_gpu = {c["index"]: c for c in cards or []}
     g = Grid(width)
@@ -500,33 +498,37 @@ def render_text(bars, foreign, gpu_list, now, since=None, until=None, color=None
     if room is None:
         g.text(ln, 0, time.strftime("%a %d %b", time.localtime(t0)), S(bold=True))
     else:
-        x = g.text(ln, 0, "━" * (lab - 9) + " ", S(fg=CYAN if mode else None))
-        g.text(ln, x, "timeline", S(fg=CYAN if mode else None, bold=True))
+        g.text(ln, 0, "┼", S(fg=HAIR if mode else None))
+        g.text(ln, 2, "TIMELINE", S(bold=True))
     marks = []
-    for k in range(cw):
+    for k in range(cw) if not palette else ():
         rule[X0 + k] = ["─", S(fg=GREY if mode else None, dim=bool(mode))]
+    for t in ticks(t0, t1, cw, 2) if palette else ():
+        rule[X0 + min(cw - 1, col(t))] = ["╷", S(fg=HAIR if mode else None)]
     for t in ticks(t0, t1, cw):
         c = col(t)
         lt = time.localtime(t)
         day = lt.tm_hour == 0 and lt.tm_min == 0
         text = time.strftime("%a %d" if day else "%H:%M", lt)
-        if ncol is not None and -12 < c - ncol < 11:  # room for "now HH:MM"
+        if ncol is not None and (-9 < c - ncol < 5 if palette and mode else -12 < c - ncol < 11):  # the time now
             continue
         if X0 + c + len(text) <= width:
             g.text(ln, X0 + c, text, S(bold=day))
-            rule[X0 + c] = ["┬", S(fg=GREY if mode else None, bold=day)]
+            rule[X0 + c] = ["│" if palette else "┬", S(fg=GREY if mode else None, bold=day)]
             marks.append(X0 + c)
     if ncol is not None:
-        now_t = "now " + hm(now)
-        g.text(ln, max(X0, min(X0 + ncol - 2, width - len(now_t))), now_t,
-               S(fg=NOWC if mode else None, bold=True))
-        rule[X0 + ncol] = ["▼", S(fg=NOWC if mode else None, bold=True)]
+        chip = bool(palette and mode)
+        now_t = f" {hm(now)} " if chip else "now " + hm(now)
+        g.text(ln, max(X0, min(X0 + ncol - 2 - chip, width - len(now_t))), now_t,
+               S(fg=INK, bg=NOWC, bold=True) if chip else S(fg=NOWC if mode else None, bold=True))
+        rule[X0 + ncol] = ["┃" if palette else "▼", S(fg=NOWC if mode else None, bold=True)]
 
     def lane_rows(lane_bars, most=None):
         """Sub-rows with no overlap of bars or labels: each bar reserves at
         least its id plus one blank, and a running bar with an unknown end
         its fade. Then each label may use the room up to the next bar.
-        most: the rows at most; a bar that finds no place is left out."""
+        most: the rows at most; what runs has a place first, then your jobs,
+        and a bar that finds none is left out."""
         items = []
         for b in lane_bars:
             kind, _ = end_info(b)
@@ -536,10 +538,19 @@ def render_text(bars, foreign, gpu_list, now, since=None, until=None, color=None
             if kind == "unknown" and ncol is not None:
                 z = max(z, min(cw, ncol + 3))
             items.append([b, a, z, max(z, a + len(str(b["id"])) + 2) + 1, kind])
+        items.sort(key=lambda i: (i[1], i[0]["id"]))
+        rows = fill(items)
+        if most is not None and len(rows) > most:
+            items.sort(key=lambda i: (i[0]["state"] not in LIVE, i[0]["user"] != me))
+            rows = [sorted(r, key=lambda i: i[1]) for r in fill(items, most)]
+        return rows
+
+    def fill(items, most=None):
+        """Each item in the first row that is free from its start to its end."""
         rows = []
-        for it in sorted(items, key=lambda i: (i[1], i[0]["id"])):
+        for it in items:
             for r in rows:
-                if r[-1][3] <= it[1]:
+                if all(o[3] <= it[1] or it[3] <= o[1] for o in reversed(r)):
                     r.append(it)
                     break
             else:
@@ -571,7 +582,7 @@ def render_text(bars, foreign, gpu_list, now, since=None, until=None, color=None
                 cells.append(("─", S(fg=shade(c0, .6), bg=shade(c0, .16)) if mode else PLAIN))
         # plain text: the first cell keeps the state glyph, the label follows
         lead = 0 if mode or st == "failed" else 1
-        label = store.clean(bar_label(b, now, room - lead, me))
+        label = store.clean(bar_label(b, now, room - lead, b["user"] if palette else me))
         if lead:
             label = {"queued": "╌", "done": "─", "cancelled": "─"}.get(st, "█") + label
         if kind == "unknown":  # the fade goes after the label, so both show
@@ -602,7 +613,7 @@ def render_text(bars, foreign, gpu_list, now, since=None, until=None, color=None
                     stl = S(fg=(200, 200, 205) if mode else None, bg=base[1])
             else:  # the part of a label past its bar: quieter than the bar
                 c0 = RED if st == "failed" else (u if st != "cancelled" else GREY)
-                stl = S(fg=shade(c0, .8) if mode else None,
+                stl = S(fg=shade(c0, .9 if palette else .8) if mode else None,
                         dim=st in ("done", "cancelled") and bool(mode))
             ln[X0 + k] = [ch, stl]
         if b["id"] in picked and mode:
@@ -692,9 +703,9 @@ def render_text(bars, foreign, gpu_list, now, since=None, until=None, color=None
             if fm and not mine_b:
                 g.text(lines[0], max(X0, X0 + (ncol or 0) + 2), f"{fm / 1024:.0f}G used outside gpuq",
                        S(fg=GREY if mode else None))
-            elif fm and len(lines) > 1:
-                g.text(lines[1], 0, f"+{fm / 1024:.0f}G foreign"[:lab], S(fg=RED if mode else None))
             rest = len({b["id"] for b in mine_b} - drawn)
+            if fm and mine_b and len(lines) > 1:
+                g.text(lines[1], 0, f"+{fm / 1024:.0f}G" + " foreign" * (not rest), S(fg=RED if mode else None))
             if rest:
                 g.text(lines[-1], lab - 1 - len(f"+{rest}"), f"+{rest}", S(fg=GREY if mode else None))
             lines = above + lines
@@ -728,7 +739,7 @@ def render_text(bars, foreign, gpu_list, now, since=None, until=None, color=None
             glyph = WAIT_GLYPH.get(b["state"], "⋯")
             why = store.clean(b["reason"] or b["state"])
             text = f"#{b['id']} {mid_cut(clean_name(b['name']), 24)}" + \
-                ("" if b["user"] == me else f" · {b['user']}") + f" ({why})"
+                ("" if palette or b["user"] == me else f" · {b['user']}") + f" ({why})"
             text = text[:cw - 3]
             if x + len(text) + 4 > cw:
                 if lines == 3:
@@ -771,12 +782,10 @@ def share(needs, room):
     return got, gap
 
 
-def gpu_head(g, lane, c, mode, extra="", x0=0, calm=False):
+def gpu_head(g, lane, c, mode, extra="", x0=0):
     """One GPU, as a labstatus dashboard shows it:
     GPU 0  util ████████░░  85%   mem ░░░░░░░░░░  1121/16380 MB.
-    c: the snapshot's card (None: the name alone). calm: thin bars, green for
-    the load and blue for the memory (gq top: the GPUs stand line on line, and
-    a busy GPU is no alarm). Return (line, next x)."""
+    c: the snapshot's card (None: the name alone). Return (line, next x)."""
     ln = g.line()
     x = g.text(ln, x0, f"GPU {lane}", S(bold=True))
     on = bool(mode) and (c is None or c.get("allowed", True))
@@ -786,20 +795,10 @@ def gpu_head(g, lane, c, mode, extra="", x0=0, calm=False):
         used, tot = c["total"] - c["free"], max(1, c["total"])
         m = used * 100 // tot
         x = g.text(ln, x, "  util ", dim)
-        load, fill = (GREEN, BLUE) if calm else (level_rgb(u), level_rgb(m))
-
-        def bar(x, p, rgb):
-            text = meter(p)
-            if not calm or not mode:
-                return g.text(ln, x, text, S(fg=rgb) if on else dim)
-            k = text.count("█")
-            return g.text(ln, g.text(ln, x, "━" * k, S(fg=rgb) if on else dim), "━" * (len(text) - k),
-                          S(fg=shade(GREY, .4)))
-        x = g.text(ln, bar(x, u, load), f" {u:>3}%", S(fg=load) if on else dim)
-        if c.get("spark") is not None:
-            x = g.text(ln, x, " " + spark(c["spark"][-SPARK_W:], 140 if calm else 100, SPARK_W),
-                       S(fg=shade(load, .7) if calm else load) if on else dim)
-        x = bar(g.text(ln, x, "   mem ", dim), m, fill)
+        load, fill = level_rgb(u), level_rgb(m)
+        x = g.text(ln, x, meter(u), S(fg=load) if on else dim)
+        x = g.text(ln, x, f" {u:>3}%", S(fg=load) if on else dim)
+        x = g.text(ln, g.text(ln, x, "   mem ", dim), meter(m), S(fg=fill) if on else dim)
         x = g.text(ln, x, f" {used / 1024:.0f}/{tot / 1024:.0f}G", PLAIN if on else dim)
     if extra:
         x = g.text(ln, x, "   " + extra, S(fg=RED if mode else None))

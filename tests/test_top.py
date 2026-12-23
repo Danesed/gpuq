@@ -79,7 +79,7 @@ def test_the_card_changes_gpu_priority_and_memory(env, top):
     a, b = held(env, "a", "b")
     t = top()
     t.wait("Enter change", "h release")
-    t.keys(DOWN, "\n").wait("change #2 b", "‹ any ›", "Enter save", "Esc close")
+    t.keys(DOWN, "\n").wait("CHANGE #2 b", "‹ any ›", "Enter save", "Esc close")
     t.keys(RIGHT, RIGHT).wait("‹ 1 ›", "was any")          # any -> 0 -> 1
     t.keys(DOWN, RIGHT, RIGHT, RIGHT).wait("‹ 3 ›")
     t.keys(DOWN, "2", "0", "g").wait("‹ 20G ›", "was 1.0G")
@@ -93,7 +93,7 @@ def test_the_card_changes_gpu_priority_and_memory(env, top):
 def test_escape_closes_the_card_and_changes_nothing(env, top):
     a, = held(env, "a")
     t = top()
-    t.keys("\n").wait("change #1 a")
+    t.keys("\n").wait("CHANGE #1 a")
     t.keys(DOWN, "7").wait("‹ 7 ›")
     t.keys("\x1b").wait("q quit")
     assert env.job(a)["prio"] == 0
@@ -104,7 +104,7 @@ def test_marked_jobs_change_together(env, top):
     env.gq("set", b, "--prio", "4")                       # order: b a c
     t = top()
     t.keys(" ", " ").wait("2 marked", "■")
-    t.keys("\n").wait("change 2 jobs", "#2 #1", "various")
+    t.keys("\n").wait("CHANGE 2 JOBS", "#2 #1", "various")
     t.keys("2").wait("‹ 2 ›")
     t.keys(DOWN, DOWN, DOWN, DOWN, RIGHT, RIGHT).wait("‹ last ›")
     t.keys("\n").wait("(and 1 more)")
@@ -128,8 +128,8 @@ def test_the_card_fits_a_small_window(env, top):
     held(env, *"abcdefgh")
     t = top(rows=24, cols=80)
     t.wait("Enter change", "Space mark", "+- priority", "c cancel", "q quit")
-    t.keys("\n").wait("change #1 a", "place", "among your queued jobs", "Esc close")
-    t.keys("9", "\n").wait("among --gpu-ids 9", "change #1 a")  # a long message is not cut
+    t.keys("\n").wait("CHANGE #1 a", "place", "among your queued jobs", "Esc close")
+    t.keys("9", "\n").wait("among --gpu-ids 9", "CHANGE #1 a")  # a long message is not cut
 
 
 def test_the_last_line_names_what_the_job_can_do(env):
@@ -184,16 +184,16 @@ def test_every_gpu_the_cursor_and_the_queue_fit_the_window(w, h, sel):
     lines, ids = tui.frame(busy(), sel=sel, width=w, height=h, last="step 1")
     text = "\n".join(lines)
     assert len(lines) == h and all(len(t) < w for t in lines) and len(ids) == 78
-    assert all(re.search(f"\n[ ▸] GPU {g}  util ", text) for g in range(4))
+    assert all(re.search(f"\n[ ▸] GPU {g}  LOAD .* 9G free", text) for g in range(4))
     assert re.search(f"▸[ ■](├─|└─|◌)? ?.?#{ids[sel]} |▸ GPU .*#{ids[sel]}\\b|▸ +[├└]─ .*#{ids[sel]} ", text)
     queue = sum(t.count("◌ #") for t in lines if not t.startswith(" #"))
     assert 3 <= queue <= 8                                  # short: it scrolls
     assert text.count(f"#{ids[sel]} ") >= 2                 # its row, and the lines about it
-    chart = lines[next((n for n, t in enumerate(lines) if re.match("━+ timeline ", t)), h):]
+    chart = lines[next((n for n, t in enumerate(lines) if t.startswith("┼ TIMELINE ")), h):]
     assert bool(chart) == (h >= 30)
     if chart:                                               # every GPU, and what runs on each
         assert [t[:5] for t in chart if t.startswith("GPU")] == [f"GPU {g}" for g in range(4)]
-        tree = "\n".join(lines[:next(n for n, t in enumerate(lines) if "━ queue ━" in t)])
+        tree = "\n".join(lines[:next(n for n, t in enumerate(lines) if t.startswith("┼ QUEUE "))])
         assert all(re.search(f"#{i}  +\\S.*G", tree) for i in ids[:8]) and tree.count("pid") == 4
 
 
@@ -213,7 +213,7 @@ def test_what_runs_stays_under_its_gpu_in_a_low_window(w, h, rows):
 
 def test_with_too_many_running_jobs_the_timeline_stays_and_the_gpu_names_them():
     lines, ids = tui.frame(busy(running=9), sel=20, width=136, height=31, last="")
-    assert any(re.match("━+ timeline ", t) for t in lines) and f"#{ids[20]}" in next(
+    assert any(t.startswith("┼ TIMELINE ") for t in lines) and f"#{ids[20]}" in next(
         t for t in lines if t.startswith("▸ GPU"))
 
 
@@ -222,7 +222,7 @@ def test_the_layout_does_not_move_with_the_cursor(h):
     snap = busy()
     where = {tuple(n for n, t in enumerate(tui.frame(snap, sel=sel, width=136, height=h,
                                                      last="step 1" if sel < 8 else "")[0])
-                   if t.startswith(("━", "GPU"))) for sel in range(78)}
+                   if t.startswith(("┼", "GPU"))) for sel in range(78)}
     assert len(where) == 1
 
 
@@ -233,8 +233,50 @@ def test_the_bar_of_the_job_under_the_cursor_is_lit_and_always_there(monkeypatch
     near = [b["id"] for b in snap["bars"] if b["start"] < snap["now"] + 10 * 3600]
     for sel, jid in enumerate([j["id"] for j in snap["jobs"]]):
         lines, ids = tui.frame(snap, sel=sel, width=136, height=31, color=True, last="")
-        chart = "\n".join(lines[next(n for n, t in enumerate(lines) if "timeline" in t):-2])
+        chart = "\n".join(lines[next(n for n, t in enumerate(lines) if "TIMELINE" in t):-2])
         assert ids[sel] == jid and (lit in chart) == (jid in near), jid
+
+
+@pytest.mark.parametrize("w", (60, 70, 76, 80, 99, 119, 160))
+def test_a_closed_gpu_says_so_in_every_window(w):
+    lines, _ = tui.frame(busy(closed=[1]), width=w, height=40, hist={g: [50] * 24 for g in range(4)}, last="")
+    gpus = [t for t in lines if t.startswith("  GPU ")]
+    assert [("closed" in t and t.endswith(": F"), t.endswith("9G free")) for t in gpus] == \
+        [(g == 1, g != 1) for g in range(4)]
+
+
+def many_users():
+    """busy(), but only #1 (running) and #70 (the 62nd of the queue) are alice's."""
+    snap = busy()
+    for x in snap["jobs"] + snap["bars"]:
+        if x["id"] not in (1, 70):
+            x.update(user=f"user{x['id'] % 9}", uid=5000 + x["id"] % 9)
+    return snap
+
+
+def test_a_user_has_one_colour_on_the_whole_screen_and_never_that_of_an_error(monkeypatch):
+    monkeypatch.setenv("COLORTERM", "truecolor")
+    snap = many_users()
+    colors = tui.palette(snap)
+    assert colors["alice"] == gantt.INDIGO and len(colors) == 11                # and bob, outside gpuq
+    assert not {gantt.RED, gantt.ORANGE, gantt.GREY, gantt.INDIGO} & {c for u, c in colors.items() if u != "alice"}
+    lines, _ = tui.frame(snap, sel=9, width=150, height=50, color=True, last="")
+    plain = [re.sub("\x1b\\[[0-9;]*m", "", t) for t in lines]
+    assert "8 running (1 yours)" in plain[0] and "70 queued (1 yours)" in plain[0]
+    chart = "\n".join(plain[next(n for n, t in enumerate(plain) if "TIMELINE" in t):])
+    assert "#2 user2: " in chart and "#1 t " in chart                          # the user first, not you
+    snap["bars"][-1]["start"] = None
+    assert tui.whole(snap, [0, 1, 2, 3], 150, False)[-1].count(snap["bars"][-1]["user"]) == 1
+
+
+def test_your_jobs_have_a_place_on_the_timeline_before_those_of_the_others():
+    snap = many_users()
+    b = next(b for b in snap["bars"] if b["id"] == 70)
+    b.update(start=snap["now"] + 4 * 3600, end=snap["now"] + 9 * 3600)
+    lines, _ = tui.frame(snap, width=136, height=31, last="")
+    chart = "\n".join(lines[next(n for n, t in enumerate(lines) if "TIMELINE" in t):-2])
+    assert "#70 q" in chart and all(f"#{i} " in chart for i in range(1, 8))    # 7 lines for 8 running jobs
+    assert re.search(r"\n\+3G +\+\d+ ", chart)                                # outside gpuq; jobs with no room
 
 
 def test_lines_are_shared_running_jobs_first():
@@ -314,11 +356,11 @@ def test_the_log_is_live_and_scrolls(env, top):
     env.wait_state(s, j, "RUNNING")
     t = top()
     t.wait(f"#{j} ", "log 100")                             # the last line, without any key
-    t.keys("l").wait(f"log of #{j}", "99 100")
+    t.keys("l").wait(f"LOG OF #{j}", "99 100")
     t.keys("\x1b[H").wait("1 2 3", "End: follow it again")
     (env.tmp / "more").write_text("")
     t.keys("\x1b[F").wait("100 the end", timeout=15)
-    t.keys("\x1b").wait("queue", "q quit")
+    t.keys("\x1b").wait("QUEUE", "q quit")
     env.gq("cancel", j)
 
 
@@ -348,8 +390,8 @@ def test_requeue_and_free_from_the_keys(env, top):
 def test_the_whole_timeline_and_the_keys_take_the_screen(env, top):
     held(env, "a")
     t = top(rows=24, cols=80)
-    t.keys("t").wait("timeline", "GPU 3", "Esc back")
-    t.keys("\x1b").wait("q quit", "queue")
+    t.keys("t").wait("TIMELINE", "GPU 3", "Esc back")
+    t.keys("\x1b").wait("q quit", "QUEUE")
     t.keys("?").wait("the view", "↓", "Esc back")            # more than 24 lines: it scrolls
     t.keys("\x1b[F").wait("change the shared GPU set")
-    t.keys("q").wait("queue", "q quit")
+    t.keys("q").wait("QUEUE", "q quit")

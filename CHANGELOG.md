@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.2.4
+
+**`gq top`**
+- New look: a head line for each part, indigo for your jobs and the memory bars, the load of each GPU
+  as a finer line of dots, a ruler with small ticks over the timeline and the time now in a red box.
+- With many users: each has one colour, the same on the whole screen and never the red of an error. On
+  the timeline the user stands before the name of the job. Beside `16 running` it says how many are yours.
+- If the timeline has no room for every job, those that run come first, then yours.
+- `closed to your jobs` is no longer cut in a narrow window.
+- Faster in terminals with 256 colours: with 200 queued jobs a high window takes 15 ms instead of 120.
+
+**Event log**
+- `BARRIER_RELEASED` is written once for each job. Before, every restart of the daemon wrote it again
+  for all the jobs that had waited long.
+
 ## 0.2.3
 
 **`gq top`**
