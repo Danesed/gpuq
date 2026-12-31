@@ -570,9 +570,10 @@ def execute(spec, cmd, offsets):
     # child after exec, so the command still dies on SIGTERM; the wrapper lives
     # on and records the exit code (gq cancel stops all of the job, the
     # wrapper too).
-    for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT, signal.SIGUSR1,
-              signal.SIGUSR2):
-        signal.signal(s, lambda *a: None)
+    ends, got = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT), []
+    for s in ends:
+        signal.signal(s, lambda n, _: got.append(n))
+    signal.signal(signal.SIGUSR1, lambda *a: None)
     signal.signal(signal.SIGUSR2, lambda *a: kill_boxes(spec))
     signal.signal(signal.SIGPIPE, signal.SIG_IGN)  # the child gets the default back
     fill = None
@@ -580,11 +581,13 @@ def execute(spec, cmd, offsets):
         os.chdir(spec["cwd"])
         env = spec.get("env")
         env = env if isinstance(env, dict) else None
-        if spec.get("fill_mem"):
-            fill = _load("fillmem").Fill(int(spec["fill_mem"]), env, spec.get("header", ""))
+        if spec.get("fill_mem") is not None:
+            fill = _load("fillmem").Fill(int(spec["fill_mem"]), env, lambda: bool(got))
             env = fill.env
-        p = start(cmd, env)
-        while True:
+        # Cancelled while the holder started (about 1 s): the command never starts.
+        rc = -got[0] if fill and got else None
+        p = start(cmd, env) if rc is None else None
+        while p:
             try:
                 rc = p.wait()
                 break

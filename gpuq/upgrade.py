@@ -164,6 +164,7 @@ def install_set(tree):
     that change what runs."""
     out = ["LICENSE", "bin/gq", "bin/gpuq"]
     for sub, pat in (("gpuq", re.compile(r"[^/]+\.py")),
+                     ("gpuq/fillsite", re.compile(r"sitecustomize\.py")),
                      ("gpuq/web", re.compile(r"index\.html|app\.js|app\.css"))):
         try:
             out += [f"{sub}/{n}" for n in os.listdir(os.path.join(tree, sub)) if pat.fullmatch(n)]

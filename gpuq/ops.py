@@ -200,7 +200,7 @@ def check_job(db, ctx, cmd, env, cwd, umask=0o022, mem=None, gpus=1, gpu_ids=Non
     unless the caller set them. nice: the caller's nice value (the job keeps
     it, as a shell child would). retry_oom: run the job once more after a
     CUDA out-of-memory error. fill_mem: the job occupies mem_mb while it runs
-    (fillmem.py). after, after_any: ids of the caller's own jobs
+    (0: the whole GPU; fillmem.py), only with mode reserved. after, after_any: ids of the caller's own jobs
     (operators: any job); in a plan (plan_k = this job's index) also "@K" for
     an earlier job K of the plan. mem_frac: a launcher's memory fraction
     (vLLM ...) times the GPU size. service: a server; it has no planned end.
@@ -278,6 +278,10 @@ def check_job(db, ctx, cmd, env, cwd, umask=0o022, mem=None, gpus=1, gpu_ids=Non
         mem_mb = frac_mem(float(mem_frac), pins, gpus)
         notes.append(f"memory {store.fmt_mem(mem_mb)} per GPU (the server's memory fraction "
                      f"{float(mem_frac):g} of the GPU)")
+    elif fill_mem and mode == "reserved":
+        mem_mb, require_idle = 0, True
+        notes.append("--fill-mem without --mem: the job occupies the whole GPU, so it waits for "
+                     "one that no other program uses")
     elif "mem_mb" in hist and not service:
         mem_mb, peak = never_fits(db, hist["mem_mb"], gpus, pins, hist["peak_mb"]), hist["peak_mb"]
         notes.append(f"memory {store.fmt_mem(mem_mb)} {learned_from(hist)}")
@@ -288,7 +292,7 @@ def check_job(db, ctx, cmd, env, cwd, umask=0o022, mem=None, gpus=1, gpu_ids=Non
         notes.append("memory not known yet: this first run gets a GPU without our other "
                      "jobs, and its peak is recorded for next time")
     if fill_mem:
-        check_fill(mem_mb, gpus, service, shown)
+        check_fill(mode, gpus, service, shown)
     if cores is None:
         cores = hist.get("cores", int(os.environ.get("GPUQ_DEFAULT_CORES", 4)))
         if "cores" in hist:
@@ -621,13 +625,14 @@ def make_room(db, uid, spec):
     return size
 
 
-def check_fill(mem_mb, gpus, service, cmd):
-    """--fill-mem only where it can work: refuse the rest with the reason."""
-    why = ("it needs the memory of the job: add --mem, e.g. --mem 40G" if not mem_mb else
+def check_fill(mode, gpus, service, cmd):
+    """--fill-mem only for a job alone on its GPU, and only where it can work:
+    refuse the rest with the reason."""
+    why = ("it works only together with --exclusive" if mode != "reserved" else
            "it works for jobs with one GPU" if gpus != 1 else
            "a server takes its memory by itself when it starts" if service else
            "it does not reach into a Docker container"
-           if re.search(r"\bdocker\b.*\brun\b", " ".join(cmd)) else None)
+           if re.search(r"(^|[\s;&|(/])docker\s+(container\s+)?run\s", " ".join(cmd)) else None)
     if why:
         raise UserError(f"--fill-mem: {why}")
 
@@ -712,6 +717,8 @@ def set_job(db, ctx, id, prio=None, gpu_ids=None, mode=None, est=None, mem=None,
     if mode:
         if mode not in ("shareable", "reserved"):
             raise UserError("mode must be shareable or reserved")
+        if r["fill_mem"] and mode != "reserved":
+            raise UserError(f"job {id} has --fill-mem, which works only together with --exclusive")
         new["mode"] = mode
     peak = None
     if mem == "auto":

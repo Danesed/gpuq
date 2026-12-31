@@ -1,11 +1,14 @@
 # Changelog
 
-## Unreleased
+## 0.2.6
 
-**`gq run --fill-mem`: the job really occupies its `--mem`**
-- Programs started outside gpuq can no longer take the memory of a running job while it is between two
-  models or two processes. For jobs with one GPU and one PyTorch process at a time; the script is not
-  changed. See "Hold the memory for real" in the README.
+**`gq run --exclusive --fill-mem`: the job really occupies its GPU**
+- Without this option, a running job's memory is reserved only in gpuq's books. A program started
+  outside gpuq can take it while the job is between two models or two processes. With `--fill-mem` the
+  job occupies the whole GPU, or what `--mem` says, from its start to its end. It works only together
+  with `--exclusive`, which alone works as before.
+- For jobs with one GPU and one PyTorch process at a time. The script is not changed. See "Hold the
+  memory for real" in the README, also for the cases in which the memory is not protected.
 
 ## 0.2.5
 

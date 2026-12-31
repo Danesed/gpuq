@@ -17,7 +17,7 @@ import subprocess
 import sys
 import time
 
-from . import gpu, limits, osread, past, store
+from . import fillmem, gpu, limits, osread, past, store
 from .store import ints
 
 WRAP = os.path.join(os.path.dirname(os.path.abspath(__file__)), "wrap.py")
@@ -418,6 +418,8 @@ class Pool:
             cand = [g for g in cand if self.count[g] == 0]
             if j["require_idle"]:
                 cand = [g for g in cand if not self.foreign[g]]
+        if j["fill_mem"] and not mem:       # it occupies all of it: nobody else may be there
+            cand = [g for g in cand if self.avail[g] >= 0.97 * self.cap[g]]
         fit = sorted((self.avail[g], g) for g in cand if self.avail[g] >= mem)
         if len(fit) < n:
             return "wait: GPU free" if j["mode"] == "reserved" else "wait: GPU memory"
@@ -1922,7 +1924,7 @@ class Scheduler:
         # HOME/USER/LOGNAME, like `env -u HOME`): only for the job's command,
         # after the drop. gpuq adds only where the job runs (the GPUs, and
         # GPUQ_JOB_ID for information), and the thread counts if asked to.
-        env = dict(spec["env"])
+        env = fillmem.without(spec["env"])
         if cpus and spec.get("threads"):
             for k in ("OMP_NUM_THREADS", "MKL_NUM_THREADS"):
                 env.setdefault(k, str(len(cpus.split(","))))
@@ -1945,7 +1947,7 @@ class Scheduler:
                      out=spec.get("out"), err=spec.get("err"), umask=spec["umask"],
                      cwd=spec["cwd"], expect=spec["expect"], rlimits=spec.get("rlimits"),
                      free_port=spec.get("free_port"), free_env=spec.get("free_env"),
-                     nice=spec.get("nice"), fill_mem=j["mem_mb"] if j["fill_mem"] else 0,
+                     nice=spec.get("nice"), fill_mem=j["mem_mb"] if j["fill_mem"] else None,
                      unit=self.unit(j) if self.system else None,
                      header=f"job {j['id']} attempt {attempt} gpus={j['gpus']} "
                             f"cpus={cpus or '-'}")
@@ -2267,7 +2269,7 @@ class Scheduler:
                             uses=store.fmt_mem(peak))
                 self.notify(j, "OVER_MEMORY", f"it uses {store.fmt_mem(peak)} of GPU memory and "
                             f"asked for {store.fmt_mem(j['mem_mb'])}: its neighbours may fail")
-            if j["fill_mem"] and peak <= top:
+            if j["fill_mem"] and (not top or peak <= top):
                 peak = 0  # it occupies what it asked for: nothing to learn from
             self.safe(j, "measure", self.db.execute,
                       "UPDATE jobs SET peak_mb=MAX(COALESCE(peak_mb,0),?), "

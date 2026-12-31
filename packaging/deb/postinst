@@ -14,7 +14,7 @@ if [ -f "$old" ] && [ ! -L "$old" ]; then
   fi
 fi
 # Bytecode that every user can read (the daemon's own is for root only).
-rm -rf /opt/gpuq/gpuq/__pycache__
+rm -rf /opt/gpuq/gpuq/__pycache__ /opt/gpuq/gpuq/fillsite/__pycache__
 /usr/bin/python3 -I -m compileall -q /opt/gpuq/gpuq
 # While it exists, clients never fall back to a private queue.
 mkdir -p /etc/gpuq

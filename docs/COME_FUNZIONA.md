@@ -401,12 +401,17 @@ I trigger vengono controllati con i tuoi permessi.
 
 ### Occupare davvero la memoria: `--fill-mem`
 
-    gq run --mem 40G --fill-mem python train.py
+    gq run --exclusive --fill-mem python train.py               # tutta la GPU
+    gq run --exclusive --mem 40G --fill-mem python train.py     # 40 GB
+
+`--fill-mem` funziona solo insieme a `--exclusive` (o `--mode reserved`); altrimenti gpuq lo rifiuta.
+`--exclusive` da solo funziona come prima.
 
 gpuq riserva la memoria di un job solo nei suoi conti. Un programma lanciato fuori da gpuq non li
 legge: se il tuo job sta tra un modello e l'altro vede memoria libera, la prende, e il tuo job cade
 quando torna a crescere. Con `--fill-mem` il job occupa davvero quello che dice `--mem`, dall'inizio
-alla fine, e mai di più:
+alla fine. Senza `--mem` occupa tutta la GPU, meno 1 GB, e aspetta una GPU che nessun altro programma
+usa:
 
 - Prima che il job usi la GPU, e tra due comandi di uno script, un piccolo processo del job tiene la
   memoria.
@@ -417,18 +422,32 @@ alla fine, e mai di più:
 
 Da sapere prima di usarlo:
 
-- Vale per job con una GPU, dove **un processo alla volta** usa la GPU. Un secondo processo non trova
-  memoria. gpuq lo rifiuta per più GPU, per i server come vLLM e per `docker run`.
-- Dichiara il picco vero più 3 GB: nelle prove da 1,5 a 2,3 GB su 40 sono andati all'avvio di CUDA.
-- Serve PyTorch 2.1 o più recente. Non usarlo per altri programmi (JAX, C++): il piccolo processo si fa
-  da parte quando li vede sulla GPU, ma ci mette fino a circa un secondo. Un programma che chiede molta
-  memoria appena parte può fallire.
-- Ogni processo Python parte da 0,5 a 1,6 s più tardi (misurato con 40 GB). `nvidia-smi` mostra il job
-  con tutta la sua `--mem`, e gpuq non impara la memoria di questi job.
-- Non coperto: un processo ucciso con `kill -9` mentre un altro programma chiede memoria di continuo.
-- Non coperto nemmeno il tempo dopo un errore di memoria che lo script cattura. PyTorch allora
-  restituisce la sua riserva; `torch.cuda.empty_cache()` la riprende.
-- Se qualcosa non funziona, il job gira come senza l'opzione, e il suo log lo dice.
+- Vale per job con una GPU, dove **un processo alla volta** usa la GPU. gpuq lo rifiuta per più GPU,
+  per i server come vLLM e per `docker run`. Non usarlo per uno script che avvia un container: i suoi
+  processi non risultano parte del job.
+- Se dai `--mem`, dichiara il picco vero più 3 GB: nelle prove da 1,5 a 2,3 GB su 40 sono andati all'avvio di CUDA.
+- Serve PyTorch 2.1 o più recente. Se un processo del job non partecipa, il piccolo processo libera
+  tutta la memoria finché quello non finisce. Ci mette fino a circa un secondo: un programma che chiede
+  molta memoria appena parte può fallire. Vale per i programmi senza PyTorch (JAX, C++), per
+  `python -I` e per gli script che cambiano `PYTHONPATH` e buttano il valore di prima: scrivi
+  `PYTHONPATH=.:$PYTHONPATH`.
+- Ogni processo Python parte da 0,5 a 1,6 s più tardi (misurato con 40 GB). `nvidia-smi` mostra tutto
+  quello che il job occupa, e anche `torch.cuda.memory_reserved()`: uno script che da lì sceglie il
+  batch può sceglierne un altro. `torch.cuda.mem_get_info()` conta come libera la parte libera della
+  riserva.
+- Le opzioni di PyTorch `expandable_segments` e `max_split_size_mb` servono alla riserva: i tuoi valori
+  non contano. `set_per_process_memory_fraction` non limita la riserva.
+- gpuq non impara la memoria di questi job, a meno che il picco superi `--mem`.
+
+La memoria **non** è protetta in questi casi:
+
+- Dopo che PyTorch ha restituito la sua riserva alla GPU: per un errore di memoria che lo script
+  cattura, o per un secondo stream CUDA o un grafo CUDA quando la riserva ha già tutta la GPU. Il log
+  del job lo dice alla fine. `torch.cuda.empty_cache()` riprende la memoria.
+- Se un processo viene ucciso con `kill -9` mentre un altro programma chiede memoria di continuo.
+- Contro un programma che prende ogni megabyte libero molte volte al secondo.
+
+Se il piccolo processo non parte, il job gira come senza l'opzione, e il suo log lo dice.
 
 ### Errori e nuovi tentativi
 

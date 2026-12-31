@@ -227,11 +227,17 @@ what the admin did by hand before: copy the source into a root-only folder, then
   the exit file.
 - The environment of the job is exactly the one the client captured. gpuq adds only
   `CUDA_VISIBLE_DEVICES`, `CUDA_DEVICE_ORDER=PCI_BUS_ID` (a value set by the user is kept,
-  and the GPUs are then given by UUID), `GPUQ_JOB_ID`, and with `--threads` the thread
-  counts the user did not set. HOME, USER and LOGNAME are not rewritten from passwd, so `gpuq env -u HOME ...` and
+  and the GPUs are then given by UUID), `GPUQ_JOB_ID`, with `--threads` the thread
+  counts the user did not set, and with `--fill-mem` `GPUQ_FILL_SOCK` and a folder of gpuq in
+  `PYTHONPATH` (removed again from jobs that are submitted from inside such a job). HOME, USER and LOGNAME are not rewritten from passwd, so `gpuq env -u HOME ...` and
   `env HOME=/x gpuq ...` behave as without gpuq, in both modes (M-5). `PYTHON*`
   variables are kept for the job on purpose (the user's own `PYTHONPATH` is normal); they
   never reach a root process: the wrapper runs with `-I` and the fixed environment.
+- **`--fill-mem`.** The holder (`gpuq/fillmem.py`) is a child of the wrapper and starts after the
+  drop: it runs as the user, with `-I`, and ends with the wrapper (`PR_SET_PDEATHSIG`). It listens on
+  an abstract Unix socket with a random name and closes every connection whose peer
+  (`SO_PEERCRED`) has another uid. It gives memory only to a process on its own GPU (compared by UUID)
+  and never signals a process. Its Python part runs inside the user's own processes.
 - **Limits (N7).** The daemon does not open a PAM session. So the wrapper applies, as root
   and before the drop, the limits that pam_limits would set at a login of that user: it reads
   `/etc/security/limits.conf` and `limits.d/*.conf` (`gpuq/limits.py`: user, `@group`, `*`,

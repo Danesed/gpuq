@@ -502,6 +502,7 @@ What gpuq adds or changes, and only this:
 | `CUDA_DEVICE_ORDER=PCI_BUS_ID` | GPU numbers then match `nvidia-smi`. If you set your own order, gpuq keeps it and names the GPUs by UUID; if it cannot read a UUID, the job fails before it starts and says so | unset it, or set `PCI_BUS_ID` |
 | CPU affinity | the cores it chose (where) | `--cores 0`: no pinning |
 | `GPUQ_JOB_ID` | information only | — |
+| `GPUQ_FILL_SOCK`, and a folder of gpuq first in `PYTHONPATH` | only with `--fill-mem`; jobs that are submitted from inside such a job do not get them | leave out `--fill-mem` |
 | `OMP_NUM_THREADS`, `MKL_NUM_THREADS` | only with `--threads`, and never over a value you set | leave out `--threads` |
 | a free `--master_port` (torchrun, DeepSpeed) or `--main_process_port` (accelerate), in argv; for TGI, the environment variables `MASTER_PORT`, `PROMETHEUS_PORT` and `SHARD_UDS_PATH` (argv unchanged). Only spellings that every supported version has (docs/ADAPTERS.md) | only when you gave none, so that two runs do not collide; the job log and the submit message say so | `--keep-argv` (argv); set the variable yourself (TGI) |
 
@@ -595,34 +596,51 @@ Triggers are checked with your own permissions.
 
 ### Hold the memory for real: `--fill-mem`
 
-    gq run --mem 40G --fill-mem python train.py
+    gq run --exclusive --fill-mem python train.py               # the whole GPU
+    gq run --exclusive --mem 40G --fill-mem python train.py     # 40 GB of it
+
+`--fill-mem` works only together with `--exclusive` (or `--mode reserved`); gpuq refuses it otherwise.
+`--exclusive` alone works as before.
 
 gpuq reserves the memory of a job in its own books. A program that somebody starts outside gpuq does
 not read them: when your job is between two models it sees free memory, takes it, and your job fails
 when it grows again. With `--fill-mem` the job really occupies what `--mem` says, from its start to
-its end, and never more:
+its end. Without `--mem` it occupies the whole GPU, less 1 GB, and waits for a GPU that no other
+program uses:
 
 - Before the first use of the GPU, and between two commands of a script, a small process of the job
-  holds the memory.
+  (the holder) has the memory.
 - When a Python process of the job starts CUDA, the memory passes into PyTorch's own pool, in pieces of
   240 MB. The script finds it there as usual, and is not changed. `torch.cuda.empty_cache()` no longer
   gives it to others.
-- When that process ends, the small process takes the memory back.
+- When that process ends, the holder takes the memory back.
 
 Know this before you use it:
 
-- It is for jobs with one GPU in which **one process at a time** uses the GPU. A second one finds no
-  memory. gpuq refuses it for several GPUs, for servers such as vLLM and for `docker run`.
-- Declare the real peak plus 3 GB: 1.5 to 2.3 GB of 40 went to the start of CUDA in our tests.
-- It needs PyTorch 2.1 or newer. Do not use it for other programs (JAX, C++): the small process steps
-  aside when it sees them on the GPU, but that takes up to about a second. A program that asks for much
-  memory at its start can fail.
-- Each Python process starts 0.5 to 1.6 s later (measured with 40 GB). `nvidia-smi` shows the job at its
-  full `--mem`, and gpuq does not learn the memory of these jobs.
-- Not covered: a process killed with `kill -9` while another program asks for memory again and again.
-- Not covered either: the time after an out-of-memory error that the script catches. PyTorch then gives
-  its pool back; `torch.cuda.empty_cache()` takes it again.
-- If anything of this fails, the job runs as without the option, and its log says so.
+- It is for jobs with one GPU in which **one process at a time** uses the GPU. gpuq refuses it for
+  several GPUs, for servers such as vLLM and for `docker run`. Do not use it for a script that starts a
+  container: the holder does not see the container's processes as part of the job.
+- If you give `--mem`, declare the real peak plus 3 GB: 1.5 to 2.3 GB of 40 went to the start of CUDA in our tests.
+- It needs PyTorch 2.1 or newer. For a process that does not take part, the holder gives all the memory
+  free until that process ends, but this takes up to about a second: a program that asks for much
+  memory at its start can fail. This holds for programs without PyTorch (JAX, C++), for `python -I`,
+  and for a script that sets `PYTHONPATH` and drops the old value: write `PYTHONPATH=.:$PYTHONPATH`.
+- Each Python process starts 0.5 to 1.6 s later (measured with 40 GB). `nvidia-smi` shows all that
+  the job occupies, and so does `torch.cuda.memory_reserved()`: a script that chooses its batch size
+  from it can choose another one. `torch.cuda.mem_get_info()` counts the free part of the pool as free.
+- PyTorch's options `expandable_segments` and `max_split_size_mb` are set for the pool; your values of
+  these two do not count. `set_per_process_memory_fraction` does not limit the pool.
+- gpuq does not learn the memory of these jobs, unless the peak is above `--mem`.
+
+The memory is **not** protected in these cases:
+
+- After PyTorch gave its pool back to the GPU: an out-of-memory error that the script catches, or
+  memory for a second CUDA stream or a CUDA graph when the pool has all of the GPU. The job's log says so
+  at the end. `torch.cuda.empty_cache()` takes the memory again.
+- When a process is killed with `kill -9` while another program asks for memory again and again.
+- Against a program that takes every free megabyte many times per second.
+
+If the holder cannot start, the job runs as without the option, and its log says so.
 
 ### Failures and retries
 

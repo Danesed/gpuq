@@ -1,3 +1,0 @@
-#!/bin/sh
-# the option gq run --fill-mem as a prefix: gq run --mem 40G fill-mem python train.py
-exec /usr/bin/python3 -I "$(dirname "$(readlink -f "$0")")/../gpuq/fillmem.py" run "$@"

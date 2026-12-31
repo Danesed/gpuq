@@ -7,9 +7,9 @@ import sys
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _SOCK = os.environ.get("GPUQ_FILL_SOCK")
-
-
+_PID = os.getpid()      # another pid later: a forked child
 _line = None    # the connection to the holder: its end tells that this process ends
+_pool = None    # (MiB moved into PyTorch's pool, PyTorch's count of lost pools then)
 
 
 def _connect():
@@ -20,9 +20,10 @@ def _connect():
     import socket
     s = socket.socket(socket.AF_UNIX)
     s.settimeout(5)
-    s.connect(_SOCK)
+    s.connect("\0" + _SOCK)
     _line = s
-    os.register_at_fork(after_in_child=_close)
+    if os.getpid() == _PID:
+        os.register_at_fork(after_in_child=_close)
 
 
 def _close():
@@ -37,16 +38,14 @@ def _ask(text):
     return _line.recv(64).decode()
 
 
-def _settings():
+def _one_piece(torch):
     """The pool must be one piece of memory that grows in small steps
     (expandable_segments), or a large tensor finds no room in it.
-    max_split_size_mb forbids to cut small tensors from a large piece."""
-    import re
-    for name in ("PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_ALLOC_CONF"):
-        old = os.environ.get(name)
-        if old or name == "PYTORCH_CUDA_ALLOC_CONF" and "PYTORCH_ALLOC_CONF" not in os.environ:
-            os.environ[name] = ",".join([x for x in (old or "").split(",") if x and not re.match(
-                r"\s*(expandable_segments|max_split_size_mb)\s*:", x)] + ["expandable_segments:True"])
+    max_split_size_mb forbids to cut small tensors from a large piece. Set for
+    this process only: the variables of the user stay as they are."""
+    settings = (getattr(torch._C, "_accelerator_setAllocatorSettings", None)    # newer versions
+                or torch.cuda.memory._set_allocator_settings)
+    settings("expandable_segments:True,max_split_size_mb:100000000")
 
 
 def _start():
@@ -55,10 +54,12 @@ def _start():
     same moment, the holder has some more. False: somebody else has it all."""
     import ctypes
     cuda, dev, ctx = ctypes.CDLL("libcuda.so.1"), ctypes.c_int(), ctypes.c_void_p()
-    if cuda.cuInit(0) or cuda.cuDeviceGet(ctypes.byref(dev), 0):
+    uuid = (ctypes.c_ubyte * 16)()
+    if (cuda.cuInit(0) or cuda.cuDeviceGet(ctypes.byref(dev), 0)
+            or cuda.cuDeviceGetUuid_v2(ctypes.byref(uuid), dev)):
         return False
     while True:
-        answer = _ask("door")
+        answer = _ask(f"door {bytes(uuid).hex()}")
         if answer != "open":
             return False
         if not cuda.cuDevicePrimaryCtxRetain(ctypes.byref(ctx), dev):
@@ -86,30 +87,52 @@ def _move(torch):
 
 def _take():
     """At the start of CUDA in this process, before its first tensor."""
+    global _pool
     try:
-        import atexit
         import torch
+        if _pool:
+            return
+        if _line is None:       # a child that was forked after `import torch`
+            _connect()
         if tuple(int(x) for x in torch.__version__.split(".")[:2]) < (2, 1):
             raise RuntimeError("it needs PyTorch 2.1 or newer")
-        _settings()
+        if (os.environ.get("PYTORCH_NO_CUDA_MEMORY_CACHING")
+                or torch.cuda.memory.get_allocator_backend() != "native"):
+            raise RuntimeError("PyTorch's own memory pool is switched off")
         if not _start():
             return _close()
+        _one_piece(torch)
         blocks = _move(torch)
         mb = sum(b.numel() for b in blocks) >> 20
         del blocks
         torch.cuda.reset_peak_memory_stats()
         _keep(torch, mb)
+        _pool = mb, _lost(torch)
         _line.sendall(f"got {mb}\n".encode())
-
-        def end():
-            """Give the memory back in steps before the process ends."""
-            _line.sendall(f"peak {torch.cuda.max_memory_allocated() >> 20}\n".encode())
-            _close()
-            torch._C._gpuq_empty_cache()
-        atexit.register(_quiet, end)
+        if os.getpid() != _PID and "multiprocessing.util" in sys.modules:
+            # such a child ends without the functions of atexit
+            sys.modules["multiprocessing.util"].Finalize(None, _end, exitpriority=-1000)
     except Exception as e:  # noqa: BLE001 - the job goes on as without fill-mem
-        os.write(2, f"[fill-mem] off in process {os.getpid()}: {e!r}\n".encode())
+        why = "no free GPU memory" if "out of memory" in repr(e) else repr(e)
+        os.write(2, f"[fill-mem] off in process {os.getpid()}: {why}\n".encode())
+        _quiet(lambda: _line.sendall(b"off\n"))
         _quiet(_close)
+
+
+def _lost(torch):
+    """How often PyTorch gave its free memory back to the GPU because an
+    allocation failed."""
+    return torch._C._cuda_memoryStats(0).get("num_alloc_retries", 0)
+
+
+def _end():
+    """The last thing before the process ends: give the memory back in steps."""
+    if _line and _pool:
+        torch = sys.modules["torch"]
+        _line.sendall(f"peak {torch.cuda.max_memory_allocated() >> 20} "
+                      f"{_lost(torch) - _pool[1]}\nbye\n".encode())
+        _close()
+        torch._C._gpuq_empty_cache()
 
 
 def _keep(torch, mb):
@@ -121,8 +144,11 @@ def _keep(torch, mb):
         """Instead of giving memory back to the GPU: take again what PyTorch
         gave back by itself after an out-of-memory error."""
         more = []
-        while torch.cuda.memory_reserved() >> 20 < mb - 20 and real_info()[0] > 600 << 20:
-            more.append(torch.empty(240 << 20, dtype=torch.uint8, device="cuda"))
+        try:
+            while torch.cuda.memory_reserved() >> 20 < mb - 20 and real_info()[0] > 600 << 20:
+                more.append(torch.empty(240 << 20, dtype=torch.uint8, device="cuda"))
+        except torch.cuda.OutOfMemoryError:     # somebody was faster, or the script set a limit
+            pass
 
     def with_pool(real):
         def mem_get_info(*a, **k):
@@ -148,21 +174,31 @@ def _quiet(f, *a):
 
 
 def _hook():
+    import atexit
     import importlib.abc
     import importlib.util
+    atexit.register(_quiet, _end)       # registered first, so it runs last
 
     class Torch(importlib.abc.MetaPathFinder):
+        """Stays until torch is loaded: other packages only ask whether torch
+        exists (importlib.util.find_spec), before anybody imports it."""
+        busy = False
+
         def find_spec(self, name, path, target=None):
-            if name != "torch":
+            if name != "torch" or self.busy or name in sys.modules:
                 return None
-            sys.meta_path.remove(self)
-            spec = importlib.util.find_spec("torch")
+            self.busy = True
+            try:
+                spec = importlib.util.find_spec(name)
+            finally:
+                self.busy = False
             if spec is None or spec.loader is None:
                 return spec
             run = spec.loader.exec_module
 
             def exec_module(module):
-                _quiet(_settings)
+                if self in sys.meta_path:
+                    sys.meta_path.remove(self)
                 _quiet(_connect)
                 run(module)
                 if _line:
@@ -184,6 +220,6 @@ def _next():
         spec.loader.exec_module(module)
 
 
-if _SOCK and os.path.exists(_SOCK):
+if _SOCK:
     _quiet(_hook)
 _next()

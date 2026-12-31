@@ -688,8 +688,9 @@ def add_run_options(s, prefix=False):
                    help="after a CUDA out-of-memory error, run the job once more (on another "
                    "GPU, or with 25%% more memory); off by default: a re-run repeats side effects")
     s.add_argument("--fill-mem", action="store_true",
-                   help="really occupy the memory of --mem while the job runs, so that programs "
-                   "outside gpuq cannot take it (PyTorch, one GPU, one process at a time)")
+                   help="only with --exclusive: really occupy the memory of --mem (without it: "
+                   "the whole GPU) while the job runs, so that programs outside gpuq cannot take "
+                   "it (PyTorch, one GPU, one process at a time)")
     s.add_argument("--hold", action="store_true", help="queue it held (release later)")
     s.add_argument("-q", "--quiet", action="store_true", help="print only the job id")
     s.add_argument("cmd", nargs=argparse.REMAINDER, help="the command to run")
