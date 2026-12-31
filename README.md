@@ -641,8 +641,8 @@ The memory is **not** protected in these cases:
 
 - After PyTorch gave its pool back to the GPU: an out-of-memory error that the script catches, or, when
   the pool has all of the GPU, memory for a second CUDA stream, for a CUDA graph, or for very many
-  tensors under 1 MB (more than about 0.5 GB together). The job's log says so at the end.
-  `torch.cuda.empty_cache()` takes the memory again.
+  tensors under 1 MB (1.6 GB together in our test; less if CUDA libraries also take memory). The job's
+  log says so at the end. `torch.cuda.empty_cache()` takes the memory again.
 - When a process is killed with `kill -9` while another program asks for memory again and again.
 - Against a program that takes every free megabyte many times per second.
 

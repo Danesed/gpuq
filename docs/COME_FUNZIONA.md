@@ -448,8 +448,8 @@ La memoria **non** è protetta in questi casi:
 
 - Dopo che PyTorch ha restituito la sua riserva alla GPU: per un errore di memoria che lo script
   cattura, oppure, quando la riserva ha già tutta la GPU, per un secondo stream CUDA, per un grafo CUDA
-  o per moltissimi tensori sotto 1 MB (più di circa 0,5 GB in tutto). Il log del job lo dice alla fine.
-  `torch.cuda.empty_cache()` riprende la memoria.
+  o per moltissimi tensori sotto 1 MB (1,6 GB in tutto nella nostra prova; meno se anche le librerie CUDA
+  prendono memoria). Il log del job lo dice alla fine. `torch.cuda.empty_cache()` riprende la memoria.
 - Se un processo viene ucciso con `kill -9` mentre un altro programma chiede memoria di continuo.
 - Contro un programma che prende ogni megabyte libero molte volte al secondo.
 
