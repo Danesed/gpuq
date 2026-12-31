@@ -192,14 +192,15 @@ def check_job(db, ctx, cmd, env, cwd, umask=0o022, mem=None, gpus=1, gpu_ids=Non
               after=(), after_any=(), when_file=None, when_log=None, expect=None, est=None,
               name=None, log=None, hold=False, env_set=None, mem_frac=None, service=False,
               port=None, proxy=False, free_port=None, free_env=None, rlimits=None,
-              threads=False, nice=None, retry_oom=False, plan_k=None):
+              threads=False, nice=None, retry_oom=False, fill_mem=False, plan_k=None):
     """Check one job and compute what is stored for it, with reads only (no
     write lock). Return the prepared job for insert_job.
 
     threads: set OMP_NUM_THREADS and MKL_NUM_THREADS to the number of cores,
     unless the caller set them. nice: the caller's nice value (the job keeps
     it, as a shell child would). retry_oom: run the job once more after a
-    CUDA out-of-memory error. after, after_any: ids of the caller's own jobs
+    CUDA out-of-memory error. fill_mem: the job occupies mem_mb while it runs
+    (fillmem.py). after, after_any: ids of the caller's own jobs
     (operators: any job); in a plan (plan_k = this job's index) also "@K" for
     an earlier job K of the plan. mem_frac: a launcher's memory fraction
     (vLLM ...) times the GPU size. service: a server; it has no planned end.
@@ -286,6 +287,8 @@ def check_job(db, ctx, cmd, env, cwd, umask=0o022, mem=None, gpus=1, gpu_ids=Non
         mem_mb, learning = 0, 1
         notes.append("memory not known yet: this first run gets a GPU without our other "
                      "jobs, and its peak is recorded for next time")
+    if fill_mem:
+        check_fill(mem_mb, gpus, service, shown)
     if cores is None:
         cores = hist.get("cores", int(os.environ.get("GPUQ_DEFAULT_CORES", 4)))
         if "cores" in hist:
@@ -310,7 +313,7 @@ def check_job(db, ctx, cmd, env, cwd, umask=0o022, mem=None, gpus=1, gpu_ids=Non
                cores_flex=int(bool(cores_flex)), prio=prio, state="HELD" if hold else "PENDING",
                est_s=est_s, when_file=when_file, when_log=when_log, expect=expect,
                service=int(bool(service)), port=port, proxy=int(bool(proxy)), pubname=pubname,
-               retry_oom=int(bool(retry_oom)))
+               retry_oom=int(bool(retry_oom)), fill_mem=int(bool(fill_mem)))
     spec = {"cmd": cmd, "env": dict(env, **env_set), "set": sorted(env_set), "cwd": cwd,
             "umask": umask, "log": log, "expect": expect, "rlimits": rl,
             "free_port": free_port, "free_env": free_env, "threads": bool(threads),
@@ -618,6 +621,17 @@ def make_room(db, uid, spec):
     return size
 
 
+def check_fill(mem_mb, gpus, service, cmd):
+    """--fill-mem only where it can work: refuse the rest with the reason."""
+    why = ("it needs the memory of the job: add --mem, e.g. --mem 40G" if not mem_mb else
+           "it works for jobs with one GPU" if gpus != 1 else
+           "a server takes its memory by itself when it starts" if service else
+           "it does not reach into a Docker container"
+           if re.search(r"\bdocker\b.*\brun\b", " ".join(cmd)) else None)
+    if why:
+        raise UserError(f"--fill-mem: {why}")
+
+
 def learned_from(hist):
     if hist["new"]:
         return (f"(first run here with {', '.join(hist['new'])}: the highest peak of this "
@@ -922,7 +936,7 @@ def retry_row(db, ctx, id, r, spec):
     check_rows(db, ctx.uid)
     keep = ("uid user name key cmd cwd mem_mb learn ngpus mode require_idle gpu_ids "
             "cores cores_flex prio est_s after_ok after_any when_file when_log "
-            "expect service port pubname retry_oom").split()
+            "expect service port pubname retry_oom fill_mem").split()
     cur = db.execute(f"INSERT INTO jobs({','.join(keep)}, seq, state, log, submit_ts) "
                      f"VALUES({','.join('?' * len(keep))}, 0, 'PENDING', '', ?)",
                      [0 if k == "mem_mb" and r["learn"] else r[k] for k in keep] + [time.time()])

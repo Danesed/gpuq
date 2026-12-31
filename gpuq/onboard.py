@@ -99,6 +99,8 @@ Useful options (all optional; the defaults are learned from the most similar ear
     --after ID      start only after job ID succeeded (a chain)
     --expect FILE   the job fails if FILE is missing at the end
     --mode reserved a GPU alone (timing runs)
+    --fill-mem      really occupy --mem while the job runs, against programs outside gpuq
+                    (one GPU, one PyTorch process at a time; --mem = real peak + 3G)
 
 Many runs of one command: `{i}` is the item, `{n}` their number. It prints the range of ids:
 

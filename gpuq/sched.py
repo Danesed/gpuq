@@ -1945,7 +1945,7 @@ class Scheduler:
                      out=spec.get("out"), err=spec.get("err"), umask=spec["umask"],
                      cwd=spec["cwd"], expect=spec["expect"], rlimits=spec.get("rlimits"),
                      free_port=spec.get("free_port"), free_env=spec.get("free_env"),
-                     nice=spec.get("nice"),
+                     nice=spec.get("nice"), fill_mem=j["mem_mb"] if j["fill_mem"] else 0,
                      unit=self.unit(j) if self.system else None,
                      header=f"job {j['id']} attempt {attempt} gpus={j['gpus']} "
                             f"cpus={cpus or '-'}")
@@ -2267,6 +2267,8 @@ class Scheduler:
                             uses=store.fmt_mem(peak))
                 self.notify(j, "OVER_MEMORY", f"it uses {store.fmt_mem(peak)} of GPU memory and "
                             f"asked for {store.fmt_mem(j['mem_mb'])}: its neighbours may fail")
+            if j["fill_mem"] and peak <= top:
+                peak = 0  # it occupies what it asked for: nothing to learn from
             self.safe(j, "measure", self.db.execute,
                       "UPDATE jobs SET peak_mb=MAX(COALESCE(peak_mb,0),?), "
                       "cpu_s=MAX(COALESCE(cpu_s,0),?) WHERE id=?",

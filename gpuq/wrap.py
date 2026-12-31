@@ -19,7 +19,7 @@ command (data["env"], after the drop). Without root (private mode) drop()
 only checks that it already runs as the owner.
 
 The job spec holds: uid, cmd, env, cwd, umask, log, out, err, exitf, cpus,
-expect, rlimits, nice, free_port, unit, header. The wrapper removes a stale
+expect, rlimits, nice, free_port, fill_mem, unit, header. The wrapper removes a stale
 exit file, opens the log files, sets the client's limits (as a shell would:
 the soft limit up to the hard one, the hard one only down) and nice value,
 changes directory, pins the CPUs and runs the command as the leader of its
@@ -31,9 +31,10 @@ writes {"rc"} to exitf + ".cmd": the gpuq prefix returns then, as `wait $!`
 would. The wrapper leads the job's session (the daemon starts it with
 setsid, or systemd starts it as a service's main process), and the exit
 file survives a daemon restart.
-Standard library only; it does not import the gpuq package. It loads one
-file of it, osread.py (the one reader of OS and user text, R8), from its
-own folder (root-owned, as this file is), by path.
+Standard library only; it does not import the gpuq package. It loads two
+files of it from its own folder (root-owned, as this file is), by path:
+osread.py (the one reader of OS and user text, R8) and, for a job with
+--fill-mem, fillmem.py.
 """
 import errno
 import json
@@ -49,16 +50,16 @@ import sys
 import time
 
 
-def _load_osread():
+def _load(name):
     import importlib.util
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "osread.py")
-    spec = importlib.util.spec_from_file_location("gpuq_wrap_osread", path)
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), name + ".py")
+    spec = importlib.util.spec_from_file_location("gpuq_wrap_" + name, path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
 
 
-osread = _load_osread()
+osread = _load("osread")
 
 OOM_RE = re.compile(r"CUDA out of memory|OutOfMemoryError|CUDA_ERROR_OUT_OF_MEMORY|"
                     r"cudaErrorMemoryAllocation|CUBLAS_STATUS_ALLOC_FAILED")
@@ -574,10 +575,15 @@ def execute(spec, cmd, offsets):
         signal.signal(s, lambda *a: None)
     signal.signal(signal.SIGUSR2, lambda *a: kill_boxes(spec))
     signal.signal(signal.SIGPIPE, signal.SIG_IGN)  # the child gets the default back
+    fill = None
     try:
         os.chdir(spec["cwd"])
         env = spec.get("env")
-        p = start(cmd, env if isinstance(env, dict) else None)
+        env = env if isinstance(env, dict) else None
+        if spec.get("fill_mem"):
+            fill = _load("fillmem").Fill(int(spec["fill_mem"]), env, spec.get("header", ""))
+            env = fill.env
+        p = start(cmd, env)
         while True:
             try:
                 rc = p.wait()
@@ -593,6 +599,9 @@ def execute(spec, cmd, offsets):
     except OSError as e:  # fork as the user failed: EAGAIN (nproc), ENOMEM, ...
         os.write(2, f"gpuq: cannot start: {e}\n".encode())
         return write_exit(spec["exitf"], {"rc": None, "error": f"cannot start: {e}"[:200]})
+    finally:
+        if fill:
+            fill.close()
     wait_job(spec, rc)
     note(spec, f"exit {rc} at {time.strftime('%Y-%m-%d %H:%M:%S')}")
     oom = False

@@ -158,7 +158,7 @@ JOB = {  # the per-job fields of submit (and of each job of submit_many)
     "mem_frac": Num(0, 1), "service": Bool, "port": Int(1, 65535), "proxy": Bool,
     "free_port": Either(PortAt, List(PortAt, 4)), "free_env": List(Str(32), 4, dedupe=True),
     "threads": Bool,
-    "retry_oom": Bool,
+    "retry_oom": Bool, "fill_mem": Bool,
 }
 COMMON = {"env": Env, "umask": Int(0, 0o777), "rlimits": Rlimits, "nice": Int(-20, 19)}
 

@@ -593,6 +593,37 @@ gets 8 free odd cores, for example `51,53,…,65` (and, with `--threads`, `OMP_N
 
 Triggers are checked with your own permissions.
 
+### Hold the memory for real: `--fill-mem`
+
+    gq run --mem 40G --fill-mem python train.py
+
+gpuq reserves the memory of a job in its own books. A program that somebody starts outside gpuq does
+not read them: when your job is between two models it sees free memory, takes it, and your job fails
+when it grows again. With `--fill-mem` the job really occupies what `--mem` says, from its start to
+its end, and never more:
+
+- Before the first use of the GPU, and between two commands of a script, a small process of the job
+  holds the memory.
+- When a Python process of the job starts CUDA, the memory passes into PyTorch's own pool, in pieces of
+  240 MB. The script finds it there as usual, and is not changed. `torch.cuda.empty_cache()` no longer
+  gives it to others.
+- When that process ends, the small process takes the memory back.
+
+Know this before you use it:
+
+- It is for jobs with one GPU in which **one process at a time** uses the GPU. A second one finds no
+  memory. gpuq refuses it for several GPUs, for servers such as vLLM and for `docker run`.
+- Declare the real peak plus 3 GB: 1.5 to 2.3 GB of 40 went to the start of CUDA in our tests.
+- It needs PyTorch 2.1 or newer. Do not use it for other programs (JAX, C++): the small process steps
+  aside when it sees them on the GPU, but that takes up to about a second. A program that asks for much
+  memory at its start can fail.
+- Each Python process starts 0.5 to 1.6 s later (measured with 40 GB). `nvidia-smi` shows the job at its
+  full `--mem`, and gpuq does not learn the memory of these jobs.
+- Not covered: a process killed with `kill -9` while another program asks for memory again and again.
+- Not covered either: the time after an out-of-memory error that the script catches. PyTorch then gives
+  its pool back; `torch.cuda.empty_cache()` takes it again.
+- If anything of this fails, the job runs as without the option, and its log says so.
+
 ### Failures and retries
 
 - **Out of GPU memory** is a failure, like any other error. With `--retry-oom` (opt-in), if
@@ -865,7 +896,7 @@ systemd (a short unit for each helper) is not in the numbers.
 `--mode shareable|reserved`, `--require-idle`, `--cores N`, `--cores-flex`, `--prio N`,
 `--after ID`, `--after-any ID`, `--when-file PATH`, `--when-log PATH:REGEX`, `--expect FILE`,
 `--est 3h`, `--name`, `--cwd`, `--log`, `--array ITEMS`, `--env K=V`, `--shell 'STRING'`, `--threads`,
-`--keep-argv`, `--retry-oom`, `--hold`, `-q`.
+`--keep-argv`, `--retry-oom`, `--fill-mem`, `--hold`, `-q`.
 The command runs without a shell (exactly the words you typed) unless you use `--shell`.
 The `gpuq` prefix takes the same options (except `--log`, `--array` and `--shell`), before the command.
 
@@ -908,7 +939,8 @@ shared GPU server where people want to queue experiments with no setup.
 - One machine only. No network between machines.
 - gpuq does not enforce memory limits on the GPU: a job that uses more than it declared can
   still take memory from others. The reservation and the learning make this rare;
-  `--retry-oom` handles the rest for commands that may run twice.
+  `--retry-oom` handles the rest for commands that may run twice. Against programs outside gpuq:
+  `--fill-mem`.
 - The forecast is a guess: it trusts the durations and assumes that foreign processes stay as
   they are.
 - Triggers and held jobs are not forecast.

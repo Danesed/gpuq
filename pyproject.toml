@@ -25,7 +25,7 @@ gpuq = "gpuq.cli:main"
 packages = ["gpuq"]
 
 [tool.setuptools.package-data]
-gpuq = ["web/index.html", "web/app.js", "web/app.css"]
+gpuq = ["web/index.html", "web/app.js", "web/app.css", "fillsite/sitecustomize.py"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

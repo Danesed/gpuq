@@ -136,7 +136,7 @@ getent group gpuq >/dev/null || run groupadd --system gpuq
 if systemctl is-active --quiet gpuq.service 2>/dev/null; then run systemctl stop gpuq.service; fi
 # A fresh copy: files removed from the source are removed here too.
 run rm -rf "$PREFIX/gpuq"
-run install -d -m 0755 -o root -g root "$PREFIX" "$PREFIX/gpuq" "$PREFIX/gpuq/web" "$PREFIX/bin"
+run install -d -m 0755 -o root -g root "$PREFIX" "$PREFIX/gpuq" "$PREFIX/gpuq/web" "$PREFIX/gpuq/fillsite" "$PREFIX/bin"
 for f in "$SRC"/gpuq/*.py; do
   run install -m 0644 -o root -g root "$f" "$PREFIX/gpuq/"
 done
@@ -147,6 +147,7 @@ done
 # itself alone, and each gq command compiles all of gpuq again (160 ms, not 70).
 umask 022
 run /usr/bin/python3 -I -m compileall -q "$PREFIX/gpuq"
+run install -m 0644 -o root -g root "$SRC/gpuq/fillsite/sitecustomize.py" "$PREFIX/gpuq/fillsite/"
 run install -m 0755 -o root -g root "$SRC/bin/gq" "$PREFIX/bin/gq"
 run install -m 0755 -o root -g root "$SRC/bin/gpuq" "$PREFIX/bin/gpuq"  # its name makes it a prefix
 run install -m 0644 -o root -g root "$SRC/LICENSE" "$PREFIX/LICENSE"

@@ -42,6 +42,7 @@ def run_kw(a):
                 when_file=a.when_file, when_log=a.when_log, expect=a.expect, est=a.est,
                 name=a.name, cwd=a.cwd, hold=a.hold, threads=a.threads,
                 keep_argv=a.keep_argv, retry_oom=a.retry_oom or None,
+                fill_mem=a.fill_mem or None,
                 env_set=dict(kv.split("=", 1) for kv in a.env or []) or None)
 
 
@@ -686,6 +687,9 @@ def add_run_options(s, prefix=False):
     s.add_argument("--retry-oom", action="store_true",
                    help="after a CUDA out-of-memory error, run the job once more (on another "
                    "GPU, or with 25%% more memory); off by default: a re-run repeats side effects")
+    s.add_argument("--fill-mem", action="store_true",
+                   help="really occupy the memory of --mem while the job runs, so that programs "
+                   "outside gpuq cannot take it (PyTorch, one GPU, one process at a time)")
     s.add_argument("--hold", action="store_true", help="queue it held (release later)")
     s.add_argument("-q", "--quiet", action="store_true", help="print only the job id")
     s.add_argument("cmd", nargs=argparse.REMAINDER, help="the command to run")

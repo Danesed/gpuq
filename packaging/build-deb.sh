@@ -13,9 +13,10 @@ if [[ -e .git && -z "$(git status --porcelain -- gpuq bin systemd packaging LICE
 fi
 T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
 D="$T/gpuq"
-install -d "$D"/{DEBIAN,opt/gpuq/{bin,gpuq/web},usr/bin,usr/lib/systemd/system,usr/share/doc/gpuq}
+install -d "$D"/{DEBIAN,opt/gpuq/{bin,gpuq/web,gpuq/fillsite},usr/bin,usr/lib/systemd/system,usr/share/doc/gpuq}
 install -m 0644 gpuq/*.py "$D/opt/gpuq/gpuq/"
 install -m 0644 gpuq/web/{index.html,app.js,app.css} "$D/opt/gpuq/gpuq/web/"
+install -m 0644 gpuq/fillsite/sitecustomize.py "$D/opt/gpuq/gpuq/fillsite/"
 install -m 0755 bin/gq bin/gpuq "$D/opt/gpuq/bin/"
 install -m 0644 LICENSE "$D/opt/gpuq/"
 install -m 0644 LICENSE "$D/usr/share/doc/gpuq/copyright"

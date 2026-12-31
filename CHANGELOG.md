@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+**`gq run --fill-mem`: the job really occupies its `--mem`**
+- Programs started outside gpuq can no longer take the memory of a running job while it is between two
+  models or two processes. For jobs with one GPU and one PyTorch process at a time; the script is not
+  changed. See "Hold the memory for real" in the README.
+
 ## 0.2.5
 
 **`gq top`: each user chooses the look**

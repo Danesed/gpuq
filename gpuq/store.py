@@ -238,6 +238,7 @@ def connect():
                       ("spec_b", "INTEGER NOT NULL DEFAULT 0"),
                       ("oom_retried", "INTEGER NOT NULL DEFAULT 0"),
                       ("retry_oom", "INTEGER NOT NULL DEFAULT 0"), ("boxes", "TEXT"),
+                      ("fill_mem", "INTEGER NOT NULL DEFAULT 0"),
                       ("killed", "INTEGER NOT NULL DEFAULT 0"),
                       ("relaunched", "INTEGER NOT NULL DEFAULT 0")):
         if col not in cols:

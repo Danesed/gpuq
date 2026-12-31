@@ -399,6 +399,37 @@ gpuq divide i core così che i job non se li contendano:
 
 I trigger vengono controllati con i tuoi permessi.
 
+### Occupare davvero la memoria: `--fill-mem`
+
+    gq run --mem 40G --fill-mem python train.py
+
+gpuq riserva la memoria di un job solo nei suoi conti. Un programma lanciato fuori da gpuq non li
+legge: se il tuo job sta tra un modello e l'altro vede memoria libera, la prende, e il tuo job cade
+quando torna a crescere. Con `--fill-mem` il job occupa davvero quello che dice `--mem`, dall'inizio
+alla fine, e mai di più:
+
+- Prima che il job usi la GPU, e tra due comandi di uno script, un piccolo processo del job tiene la
+  memoria.
+- Quando un processo Python del job avvia CUDA, la memoria passa nella riserva di PyTorch, a pezzi di
+  240 MB. Lo script la trova lì come sempre e non va cambiato. `torch.cuda.empty_cache()` non la
+  regala più agli altri.
+- Quando quel processo finisce, il piccolo processo riprende la memoria.
+
+Da sapere prima di usarlo:
+
+- Vale per job con una GPU, dove **un processo alla volta** usa la GPU. Un secondo processo non trova
+  memoria. gpuq lo rifiuta per più GPU, per i server come vLLM e per `docker run`.
+- Dichiara il picco vero più 3 GB: nelle prove da 1,5 a 2,3 GB su 40 sono andati all'avvio di CUDA.
+- Serve PyTorch 2.1 o più recente. Non usarlo per altri programmi (JAX, C++): il piccolo processo si fa
+  da parte quando li vede sulla GPU, ma ci mette fino a circa un secondo. Un programma che chiede molta
+  memoria appena parte può fallire.
+- Ogni processo Python parte da 0,5 a 1,6 s più tardi (misurato con 40 GB). `nvidia-smi` mostra il job
+  con tutta la sua `--mem`, e gpuq non impara la memoria di questi job.
+- Non coperto: un processo ucciso con `kill -9` mentre un altro programma chiede memoria di continuo.
+- Non coperto nemmeno il tempo dopo un errore di memoria che lo script cattura. PyTorch allora
+  restituisce la sua riserva; `torch.cuda.empty_cache()` la riprende.
+- Se qualcosa non funziona, il job gira come senza l'opzione, e il suo log lo dice.
+
 ### Errori e nuovi tentativi
 
 - **Memoria GPU esaurita** è un fallimento, come ogni altro errore. Con `--retry-oom` (da
