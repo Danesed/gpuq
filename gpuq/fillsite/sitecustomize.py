@@ -143,40 +143,49 @@ def _keep(torch, mb):
     def empty_cache(*a, **k):
         """Instead of giving memory back to the GPU: take again what PyTorch
         gave back by itself after an out-of-memory error."""
-        before, more = torch.cuda.max_memory_allocated(), []
+        before, more = torch._C._cuda_memoryStats(0), []
         try:
             while torch.cuda.memory_reserved() >> 20 < mb - 20 and real_info()[0] > 600 << 20:
                 more.append(torch.empty(240 << 20, dtype=torch.uint8, device="cuda"))
         except torch.cuda.OutOfMemoryError:     # somebody was faster, or the script set a limit
             pass
-        if more:        # these were no tensors of the script: its peak is still the one before
+        if more:        # these were no tensors of the script: its peaks are still those before
             more.clear()
-            real_reset(0)
-            peak[0] = before
+            torch._C._cuda_resetPeakMemoryStats(0)
+            kept.update(before)
 
-    def memory_stats(*a):
-        stats = real_stats(*a)
-        tensors = stats["allocated_bytes"]["all"]
-        tensors["peak"] = max(tensors["peak"], peak[0])
-        return stats
+    def higher(new, old):
+        for key, was in old.items():
+            if isinstance(was, dict):
+                higher(new[key], was)
+            elif key == "peak":
+                new[key] = max(new[key], was)
+        return new
 
-    def reset_peak(*a):
-        peak[0] = 0
-        return real_reset(*a)
+    def with_peaks(real):
+        return lambda dev=0: higher(real(dev), {} if dev else kept)
+
+    def and_forget(real):
+        def reset_peak(dev=0):
+            if not dev:
+                kept.clear()
+            return real(dev)
+        return reset_peak
 
     def with_pool(real):
         def mem_get_info(*a, **k):
             free, total = real(*a, **k)
             return free + pool_free(), total
         return mem_get_info
-    peak = [0]
+    kept = {}       # PyTorch's statistics from before the pool was taken again
     real_info = torch.cuda.memory.mem_get_info
-    real_stats, real_reset = torch._C._cuda_memoryStats, torch._C._cuda_resetPeakMemoryStats
-    torch._C._cuda_memoryStats, torch._C._cuda_resetPeakMemoryStats = memory_stats, reset_peak
     torch._C._gpuq_empty_cache = torch._C._cuda_emptyCache
-    for name in ("_cuda_emptyCache", "_accelerator_emptyCache"):
-        if hasattr(torch._C, name):
-            setattr(torch._C, name, empty_cache)
+    for change, *names in ((lambda real: empty_cache, "_cuda_emptyCache", "_accelerator_emptyCache"),
+                           (with_peaks, "_cuda_memoryStats", "_accelerator_getDeviceStats"),
+                           (and_forget, "_cuda_resetPeakMemoryStats", "_accelerator_resetPeakStats")):
+        for name in names:
+            if hasattr(torch._C, name):
+                setattr(torch._C, name, change(getattr(torch._C, name)))
     torch.cuda.memory.mem_get_info = torch.cuda.mem_get_info = with_pool(real_info)
     acc = getattr(torch, "accelerator", None)
     if hasattr(acc, "get_memory_info"):

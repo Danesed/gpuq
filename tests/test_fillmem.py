@@ -347,8 +347,10 @@ class _C:
     def _cuda_emptyCache(): cuda.log.append("given back"); print("given back", flush=True)
     peak = 42 << 20
     def _cuda_memoryStats(d): return {"num_alloc_retries": len([x for x in cuda.log if x == "retry"]),
-                                      "allocated_bytes": {"all": {"peak": _C.peak}}}
+                                      "oversize_alloc": {"current": 0, "peak": 0},
+                                      "allocated_bytes": {"all": {"current": 1, "peak": _C.peak}}}
     def _cuda_resetPeakMemoryStats(d): _C.peak = 42 << 20
+    _accelerator_getDeviceStats, _accelerator_resetPeakStats = _cuda_memoryStats, _cuda_resetPeakMemoryStats
 class cuda:
     class OutOfMemoryError(RuntimeError): pass
     calls, log, room = [], [], int(os.environ.get("ROOM", 5000))
@@ -521,11 +523,15 @@ def test_empty_cache_takes_the_memory_again(tmp_path):
     peak that the script reads is that of its own tensors, until it resets it."""
     code = USE + """
 cuda = torch.cuda; cuda.memory_reserved = lambda: 0; cuda.room = 300; torch._C.peak = 70 << 20
-torch._C._cuda_emptyCache(); print(cuda.log, torch._C.peak >> 20, cuda.max_memory_allocated() >> 20)
-torch._C._cuda_resetPeakMemoryStats(0); print(cuda.max_memory_allocated() >> 20)"""
+def peaks(): return [f(d)["allocated_bytes"]["all"]["peak"] >> 20 for d in (0, 1)
+                     for f in (torch._C._cuda_memoryStats, torch._C._accelerator_getDeviceStats)]
+torch._C._cuda_emptyCache(); print(cuda.log, peaks())
+torch._C._accelerator_resetPeakStats(1); print(peaks())
+torch._C._accelerator_resetPeakStats(0); print(peaks())"""
     code = code.replace("import torch\n", "import torch\ntorch.cuda.memory.mem_get_info = lambda: (9 << 30, 9 << 30)\n")
     out, _ = python(tmp_path, code, ["open", "240", "240", "end"])
-    assert out.splitlines()[-3:] == [f"['{ONE}', 240, 240, 'reset', 240] 42 70", "42", "given back"]
+    assert out.splitlines()[-4:] == [f"['{ONE}', 240, 240, 'reset', 240] [70, 70, 42, 42]",
+                                     "[70, 70, 42, 42]", "[42, 42, 42, 42]", "given back"]
 
 
 def test_hook_never_breaks_a_program(tmp_path):
