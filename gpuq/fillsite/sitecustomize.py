@@ -157,9 +157,9 @@ def _keep(torch, mb):
     def higher(new, old):
         for key, was in old.items():
             if isinstance(was, dict):
-                higher(new[key], was)
+                higher(new.get(key, {}), was)
             elif key == "peak":
-                new[key] = max(new[key], was)
+                new[key] = max(new.get(key, 0), was)
         return new
 
     def with_peaks(real):

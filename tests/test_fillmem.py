@@ -350,7 +350,9 @@ class _C:
                                       "oversize_alloc": {"current": 0, "peak": 0},
                                       "allocated_bytes": {"all": {"current": 1, "peak": _C.peak}}}
     def _cuda_resetPeakMemoryStats(d): _C.peak = 42 << 20
-    _accelerator_getDeviceStats, _accelerator_resetPeakStats = _cuda_memoryStats, _cuda_resetPeakMemoryStats
+    def _accelerator_getDeviceStats(d):     # with fewer entries
+        return {"allocated_bytes": _C._cuda_memoryStats(d)["allocated_bytes"]}
+    _accelerator_resetPeakStats = _cuda_resetPeakMemoryStats
 class cuda:
     class OutOfMemoryError(RuntimeError): pass
     calls, log, room = [], [], int(os.environ.get("ROOM", 5000))
