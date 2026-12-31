@@ -69,6 +69,21 @@ def test_the_whole_gpu_is_never_one_that_somebody_uses(env):
     assert env.job(j)["gpus"] == "3"
 
 
+def test_a_waiting_job_does_not_stop_the_others(env, monkeypatch):
+    """No GPU will ever be empty enough for it (a desktop is on each), also not
+    when gpuq's own jobs end: it must not hold back the jobs behind it."""
+    monkeypatch.setenv("GPUQ_STARVE", "0")
+    s = env.sched()
+    for g in range(4):
+        env.set_base(g, 5000)
+    big = env.submit("--exclusive", "--fill-mem", "--cores", "0", "--", "sleep", "1")
+    small = env.submit("--mem", "2G", "--cores", "0", "--", "sleep", "1")
+    env.run_until(s, lambda: env.job(small)["state"] == "DONE")
+    assert env.job(big)["state"] == "PENDING"
+    env.gq("set", big, "--mem", "20G")      # beside the desktop is enough now
+    env.run_until(s, lambda: env.job(big)["state"] == "DONE")
+
+
 def test_kept_by_retry(env):
     j = env.submit("--exclusive", "--mem", "10G", "--fill-mem", "--cores", "0", "--", "sleep", "1")
     env.gq("cancel", j)
@@ -119,6 +134,8 @@ def test_wrapper_passes_on_the_environment(tmp_path, monkeypatch, mb):
     closed = []
 
     class Fake:
+        p = None
+
         def __init__(self, mem, env, stop):
             assert mem == mb and not stop()
             self.env = dict(env, GPUQ_FILL_SOCK="S")
@@ -188,6 +205,24 @@ def test_a_cancel_while_the_holder_starts_never_starts_the_command(env, fake, tm
     env.gq("cancel", j)
     env.run_until(s, lambda: env.job(j)["state"] == "CANCELLED")
     assert time.monotonic() - t < 5 and not ran.exists()
+
+
+def test_the_holder_lives_as_long_as_the_job(env, fake, tmp_path):
+    """The command may leave programs behind: the job goes on until they end."""
+    s, out = env.sched(), tmp_path / "o"
+    late = f"sleep 3; pgrep -f 'fillmem.py [h]older' > {out}"
+    j = env.submit("--exclusive", "--fill-mem", "--cores", "0", "--", "sh", "-c", f"({late}) &")
+    env.run_until(s, lambda: env.job(j)["state"] == "DONE", 20)
+    assert len(out.read_text().split()) == 1
+    assert "it started still run" in open(env.job(j)["log"]).read()
+
+
+@pytest.mark.parametrize("mode", ["0", "3"])
+def test_not_on_a_gpu_that_accepts_one_process(fake, monkeypatch, mode):
+    monkeypatch.setenv("FAKE_MODE", mode)
+    f = fillmem.Fill(4096, dict(os.environ))
+    f.close()
+    assert (fillmem.SOCK in f.env) == (mode == "0")
 
 
 def test_a_job_submitted_inside_does_not_get_the_memory(env, fake, tmp_path, monkeypatch):
@@ -310,7 +345,10 @@ __version__ = os.environ.get("TORCH_VERSION", "2.15.0+cu132")
 uint8 = "uint8"
 class _C:
     def _cuda_emptyCache(): cuda.log.append("given back"); print("given back", flush=True)
-    def _cuda_memoryStats(d): return {"num_alloc_retries": len([x for x in cuda.log if x == "retry"])}
+    peak = 42 << 20
+    def _cuda_memoryStats(d): return {"num_alloc_retries": len([x for x in cuda.log if x == "retry"]),
+                                      "allocated_bytes": {"all": {"peak": _C.peak}}}
+    def _cuda_resetPeakMemoryStats(d): _C.peak = 42 << 20
 class cuda:
     class OutOfMemoryError(RuntimeError): pass
     calls, log, room = [], [], int(os.environ.get("ROOM", 5000))
@@ -322,7 +360,7 @@ class cuda:
     def _lazy_call(f): cuda.calls.append(f)
     def memory_reserved(): return 700
     def memory_allocated(): return 300
-    def max_memory_allocated(): return 42 << 20
+    def max_memory_allocated(): return _C._cuda_memoryStats(0)["allocated_bytes"]["all"]["peak"]
     def reset_peak_memory_stats(): cuda.log.append("reset")
 class empty:
     def __init__(self, n, dtype=None, device=None):
@@ -478,14 +516,16 @@ def test_empty_cache_keeps_the_pool(tmp_path):
     assert out.splitlines()[-2:] == [f"['{ONE}', 240, 'reset']", "given back"]  # only at the end
 
 
-def test_empty_cache_never_fails(tmp_path):
-    """It takes memory again: there may be none, or a limit that the script set."""
+def test_empty_cache_takes_the_memory_again(tmp_path):
+    """There may be none, or a limit that the script set: no error then. The
+    peak that the script reads is that of its own tensors, until it resets it."""
     code = USE + """
-cuda = torch.cuda; cuda.memory_reserved = lambda: 0; cuda.room = 300
-torch._C._cuda_emptyCache(); print(cuda.log)"""
+cuda = torch.cuda; cuda.memory_reserved = lambda: 0; cuda.room = 300; torch._C.peak = 70 << 20
+torch._C._cuda_emptyCache(); print(cuda.log, torch._C.peak >> 20, cuda.max_memory_allocated() >> 20)
+torch._C._cuda_resetPeakMemoryStats(0); print(cuda.max_memory_allocated() >> 20)"""
     code = code.replace("import torch\n", "import torch\ntorch.cuda.memory.mem_get_info = lambda: (9 << 30, 9 << 30)\n")
     out, _ = python(tmp_path, code, ["open", "240", "240", "end"])
-    assert out.splitlines()[-2:] == [f"['{ONE}', 240, 240, 'reset', 240]", "given back"]
+    assert out.splitlines()[-3:] == [f"['{ONE}', 240, 240, 'reset', 240] 42 70", "42", "given back"]
 
 
 def test_hook_never_breaks_a_program(tmp_path):

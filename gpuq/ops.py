@@ -279,7 +279,7 @@ def check_job(db, ctx, cmd, env, cwd, umask=0o022, mem=None, gpus=1, gpu_ids=Non
         notes.append(f"memory {store.fmt_mem(mem_mb)} per GPU (the server's memory fraction "
                      f"{float(mem_frac):g} of the GPU)")
     elif fill_mem and mode == "reserved":
-        mem_mb, require_idle = 0, True
+        mem_mb = 0
         notes.append("--fill-mem without --mem: the job occupies the whole GPU, so it waits for "
                      "one that no other program uses")
     elif "mem_mb" in hist and not service:

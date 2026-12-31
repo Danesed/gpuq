@@ -14,6 +14,7 @@ int cuMemAlloc_v2(unsigned long long *p, size_t n) {
   used += n; *p = n; return 0; }
 int cuMemFree_v2(unsigned long long p) { used -= p; return 0; }
 int nvmlInit_v2(void) { return 0; }
+int nvmlDeviceGetComputeMode(void *d, int *m) { char *e = getenv("FAKE_MODE"); *m = e ? atoi(e) : 0; return 0; }
 int nvmlDeviceGetHandleByUUID(const char *u, void **d) { *d = (void *)1; return 0; }
 /* the processes on the GPU: the numbers in the file $FAKE_PIDS */
 int nvmlDeviceGetComputeRunningProcesses_v3(void *d, unsigned *n, void *b) {

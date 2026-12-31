@@ -422,9 +422,14 @@ usa:
 
 Da sapere prima di usarlo:
 
-- Vale per job con una GPU, dove **un processo alla volta** usa la GPU. gpuq lo rifiuta per più GPU,
+- Vale per job con una GPU, dove **un processo alla volta** usa la GPU. Conta anche un processo padre
+  che chiede solo il nome della GPU con `torch.cuda.get_device_name()`: riceve tutta la memoria, e i
+  suoi processi figli non ne trovano. gpuq rifiuta l'opzione per più GPU,
   per i server come vLLM e per `docker run`. Non usarlo per uno script che avvia un container: i suoi
   processi non risultano parte del job.
+- La memoria è per PyTorch. Se lo stesso script usa la GPU anche con un'altra libreria (XGBoost, FAISS,
+  CuPy), quella libreria non trova quasi niente quando il job occupa tutta la GPU, e fallisce. Dai
+  `--mem` solo per la parte di PyTorch: il resto della GPU rimane libero per la libreria, ma non protetto.
 - Se dai `--mem`, dichiara il picco vero più 3 GB: nelle prove da 1,5 a 2,3 GB su 40 sono andati all'avvio di CUDA.
 - Serve PyTorch 2.1 o più recente. Se un processo del job non partecipa, il piccolo processo libera
   tutta la memoria finché quello non finisce. Ci mette fino a circa un secondo: un programma che chiede
@@ -442,8 +447,9 @@ Da sapere prima di usarlo:
 La memoria **non** è protetta in questi casi:
 
 - Dopo che PyTorch ha restituito la sua riserva alla GPU: per un errore di memoria che lo script
-  cattura, o per un secondo stream CUDA o un grafo CUDA quando la riserva ha già tutta la GPU. Il log
-  del job lo dice alla fine. `torch.cuda.empty_cache()` riprende la memoria.
+  cattura, oppure, quando la riserva ha già tutta la GPU, per un secondo stream CUDA, per un grafo CUDA
+  o per moltissimi tensori sotto 1 MB (più di circa 0,5 GB in tutto). Il log del job lo dice alla fine.
+  `torch.cuda.empty_cache()` riprende la memoria.
 - Se un processo viene ucciso con `kill -9` mentre un altro programma chiede memoria di continuo.
 - Contro un programma che prende ogni megabyte libero molte volte al secondo.
 

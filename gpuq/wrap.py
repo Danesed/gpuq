@@ -601,11 +601,12 @@ def execute(spec, cmd, offsets):
         rc = 126
     except OSError as e:  # fork as the user failed: EAGAIN (nproc), ENOMEM, ...
         os.write(2, f"gpuq: cannot start: {e}\n".encode())
-        return write_exit(spec["exitf"], {"rc": None, "error": f"cannot start: {e}"[:200]})
-    finally:
         if fill:
             fill.close()
-    wait_job(spec, rc)
+        return write_exit(spec["exitf"], {"rc": None, "error": f"cannot start: {e}"[:200]})
+    wait_job(spec, rc, fill and fill.p and fill.p.pid)
+    if fill:
+        fill.close()
     note(spec, f"exit {rc} at {time.strftime('%Y-%m-%d %H:%M:%S')}")
     oom = False
     for path, off in offsets.items():
@@ -638,24 +639,24 @@ def own_cgroup(unit):
     return None
 
 
-def job_left(procs):
+def job_left(procs, holder=None):
     """Other live processes of the job: of its unit's cgroup (procs), else of
-    the wrapper's session."""
-    me = os.getpid()
+    the wrapper's session. holder: the pid of our own helper (fillmem.py)."""
+    me = os.getpid(), holder
     if procs:
         try:
-            pids = [int(x) for x in osread.read_bytes(procs).split() if int(x) != me]
+            pids = [int(x) for x in osread.read_bytes(procs).split() if int(x) not in me]
         except (OSError, ValueError):
             pids = None
         if pids is not None:
             return [p for p in pids if state_of(p) not in ("Z", "X", None)]
     out = []
     for name in os.listdir("/proc"):
-        if not name.isdigit() or int(name) == me:
+        if not name.isdigit() or int(name) in me:
             continue
         try:  # bytes: another user's process name may be any bytes (R8-3)
             rest = osread.read_bytes(f"/proc/{name}/stat").rsplit(b")", 1)[1].split()
-            if int(rest[3]) == me and rest[0] not in (b"Z", b"X"):
+            if int(rest[3]) == me[0] and rest[0] not in (b"Z", b"X"):
                 out.append(int(name))
         except (OSError, IndexError, ValueError):
             continue
@@ -670,7 +671,7 @@ def state_of(pid):
         return None
 
 
-def wait_job(spec, rc):
+def wait_job(spec, rc, holder=None):
     """The job is all its processes, not only its first one: a command that
     leaves processes behind (`sh -c 'server & exit 0'`) keeps the job
     running, with its GPUs and cores, until they end; gq cancel stops them
@@ -679,7 +680,7 @@ def wait_job(spec, rc):
     session. The command's own exit is written at once to exitf + ".cmd"
     for the gpuq prefix, which returns then (as `wait $!` would)."""
     procs = own_cgroup(spec.get("unit"))
-    left = job_left(procs)
+    left = job_left(procs, holder)
     if not left:
         return
     try:
@@ -690,7 +691,7 @@ def wait_job(spec, rc):
                "run: the job ends when they end (gq cancel stops them)")
     while left:
         time.sleep(1.0)
-        left = job_left(procs)
+        left = job_left(procs, holder)
 
 
 def main():

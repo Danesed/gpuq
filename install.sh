@@ -143,11 +143,11 @@ done
 for f in index.html app.js app.css; do
   run install -m 0644 -o root -g root "$SRC/gpuq/web/$f" "$PREFIX/gpuq/web/"
 done
+run install -m 0644 -o root -g root "$SRC/gpuq/fillsite/sitecustomize.py" "$PREFIX/gpuq/fillsite/"
 # Bytecode that every user can read. Else the daemon writes it (UMask=0077) for
 # itself alone, and each gq command compiles all of gpuq again (160 ms, not 70).
 umask 022
 run /usr/bin/python3 -I -m compileall -q "$PREFIX/gpuq"
-run install -m 0644 -o root -g root "$SRC/gpuq/fillsite/sitecustomize.py" "$PREFIX/gpuq/fillsite/"
 run install -m 0755 -o root -g root "$SRC/bin/gq" "$PREFIX/bin/gq"
 run install -m 0755 -o root -g root "$SRC/bin/gpuq" "$PREFIX/bin/gpuq"  # its name makes it a prefix
 run install -m 0644 -o root -g root "$SRC/LICENSE" "$PREFIX/LICENSE"

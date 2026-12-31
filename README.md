@@ -617,9 +617,14 @@ program uses:
 
 Know this before you use it:
 
-- It is for jobs with one GPU in which **one process at a time** uses the GPU. gpuq refuses it for
-  several GPUs, for servers such as vLLM and for `docker run`. Do not use it for a script that starts a
-  container: the holder does not see the container's processes as part of the job.
+- It is for jobs with one GPU in which **one process at a time** uses the GPU. A parent process that
+  only asks for the GPU's name with `torch.cuda.get_device_name()` counts too: it gets all the memory,
+  and its child processes find none. gpuq refuses the option for several GPUs, for servers such as vLLM
+  and for `docker run`. Do not use it for a script that starts a container: the holder does not see the
+  container's processes as part of the job.
+- The memory is for PyTorch. If the same script also uses the GPU through another library (XGBoost,
+  FAISS, CuPy), that library finds almost nothing when the job holds the whole GPU, and fails. Give
+  `--mem` with PyTorch's part only: the rest of the GPU stays free for the library, but not protected.
 - If you give `--mem`, declare the real peak plus 3 GB: 1.5 to 2.3 GB of 40 went to the start of CUDA in our tests.
 - It needs PyTorch 2.1 or newer. For a process that does not take part, the holder gives all the memory
   free until that process ends, but this takes up to about a second: a program that asks for much
@@ -634,9 +639,10 @@ Know this before you use it:
 
 The memory is **not** protected in these cases:
 
-- After PyTorch gave its pool back to the GPU: an out-of-memory error that the script catches, or
-  memory for a second CUDA stream or a CUDA graph when the pool has all of the GPU. The job's log says so
-  at the end. `torch.cuda.empty_cache()` takes the memory again.
+- After PyTorch gave its pool back to the GPU: an out-of-memory error that the script catches, or, when
+  the pool has all of the GPU, memory for a second CUDA stream, for a CUDA graph, or for very many
+  tensors under 1 MB (more than about 0.5 GB together). The job's log says so at the end.
+  `torch.cuda.empty_cache()` takes the memory again.
 - When a process is killed with `kill -9` while another program asks for memory again and again.
 - Against a program that takes every free megabyte many times per second.
 

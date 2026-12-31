@@ -104,9 +104,14 @@ class Holder:
         self.ck(self.cu.cuCtxCreate_v2(ctypes.byref(ctx), 0, dev), "cuCtxCreate")
         self.nv, self.dev = ctypes.CDLL("libnvidia-ml.so.1"), ctypes.c_void_p()
         self.ck(self.nv.nvmlInit_v2(), "nvmlInit")
+        os.close(os.pidfd_open(os.getpid()))    # without it (Linux before 5.3) we could not work
         self.uuid = h = bytes(uuid).hex()
         text = f"GPU-{h[:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:]}"
         self.ck(self.nv.nvmlDeviceGetHandleByUUID(text.encode(), ctypes.byref(self.dev)), text)
+        mode = ctypes.c_int()
+        self.ck(self.nv.nvmlDeviceGetComputeMode(self.dev, ctypes.byref(mode)), "nvmlDeviceGetComputeMode")
+        if mode.value > 1:
+            raise RuntimeError("this GPU accepts only one process (its compute mode)")
         self.own = self.on_gpu().get(os.getpid(), 600)  # MiB of this process's CUDA context
         total = ctypes.c_size_t()
         self.ck(self.cu.cuDeviceTotalMem_v2(ctypes.byref(total), dev), "cuDeviceTotalMem")
@@ -223,8 +228,9 @@ class Holder:
                     say(f"process {pid} used at most {gb(int(rest[0]))} of it for tensors")
                     if int(rest[1]):
                         say(f"process {pid}: PyTorch gave its pool back to the GPU {int(rest[1])} "
-                            "times (a second CUDA stream, CUDA graphs, or an out-of-memory error): "
-                            "after that the memory was not held")
+                            "times (an out-of-memory error, a second CUDA stream, CUDA graphs, or "
+                            "many tensors under 1 MB): after that the memory was not held, until "
+                            "the script called torch.cuda.empty_cache()")
                 elif word == b"bye" and self.owner == pid:
                     self.owner = None
                     self.past.add(pid)

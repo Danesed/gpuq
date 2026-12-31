@@ -415,11 +415,7 @@ class Pool:
             return "never fits on allowed GPUs"
         cand = [g for g in cand if g not in self.reserved]
         if j["mode"] == "reserved" or learning(j):
-            cand = [g for g in cand if self.count[g] == 0]
-            if j["require_idle"]:
-                cand = [g for g in cand if not self.foreign[g]]
-        if j["fill_mem"] and not mem:       # it occupies all of it: nobody else may be there
-            cand = [g for g in cand if self.avail[g] >= 0.97 * self.cap[g]]
+            cand = [g for g in cand if self.count[g] == 0 and self.idle(j, g, self.avail)]
         fit = sorted((self.avail[g], g) for g in cand if self.avail[g] >= mem)
         if len(fit) < n:
             return "wait: GPU free" if j["mode"] == "reserved" else "wait: GPU memory"
@@ -428,6 +424,14 @@ class Pool:
         if cpus is None:
             return "wait: CPU cores"
         return gpus, cpus
+
+    def idle(self, j, g, free):
+        """False if job j may not use GPU g because of programs outside gpuq.
+        --fill-mem without --mem occupies all of the GPU, so nobody else may
+        be there, also nobody that the driver does not list (a desktop)."""
+        whole = j["fill_mem"] and not j["mem_mb"]
+        return not ((j["require_idle"] or whole) and self.foreign[g]
+                    or whole and free[g] < 0.97 * self.cap[g])
 
     def fits_when_drained(self, j, allowed):
         """True if j would fit once all our own jobs have ended. Only such a
@@ -438,8 +442,7 @@ class Pool:
         if learning(j):
             mem = store.parse_mem(os.environ.get("GPUQ_LEARN_MIN", "4G"))
         cand = [g for g in allowed if (not pins or g in pins) and g not in avoid]
-        if j["require_idle"]:
-            cand = [g for g in cand if not self.foreign[g]]
+        cand = [g for g in cand if self.idle(j, g, self.drained)]
         if j["mode"] == "reserved" or learning(j):
             cand = [g for g in cand if g not in self.forever]  # a server never ends
         return sum(1 for g in cand if self.drained[g] >= mem) >= n
